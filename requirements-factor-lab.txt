@@ -6,4 +6,5 @@ rqdatac>=3.7
 Flask>=3.0
 flask-cors>=5.0
 gunicorn>=22.0
+pyarrow>=14.0  # required by research_core.strategy_operations (readiness/dataset_builder/dataset_validation)
 clickhouse-driver>=0.2.9  # optional runtime dependency for amazingdata ClickHouse access
