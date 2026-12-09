@@ -121,7 +121,7 @@ def _check_hash(path: Path, sidecar: dict[str, Any]) -> None:
 def _date_series(frame: pd.DataFrame, column: str, *, nullable: bool) -> pd.Series:
     values = frame[column]
     if ptypes.is_datetime64_any_dtype(values.dtype):
-        if ptypes.is_datetime64tz_dtype(values.dtype):
+        if isinstance(values.dtype, pd.DatetimeTZDtype):
             raise RQDataPanelError(f"{column} must not contain timezone-aware timestamps")
         parsed = values
     elif ptypes.is_object_dtype(values.dtype):
@@ -133,7 +133,7 @@ def _date_series(frame: pd.DataFrame, column: str, *, nullable: bool) -> pd.Seri
     else:
         raise RQDataPanelError(f"{column} must have a date or timestamp type")
 
-    if ptypes.is_datetime64tz_dtype(parsed.dtype):
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype):
         raise RQDataPanelError(f"{column} must not contain timezone-aware timestamps")
     if not nullable and parsed.isna().any():
         raise RQDataPanelError(f"{column} must not contain null values")
