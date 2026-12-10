@@ -24,6 +24,30 @@ from typing import Any, Optional
 
 import numpy as np
 
+from research_core.factor_lab.inference import multiple_testing_correction
+
+
+def _ic_two_sided_pvalue(
+    ic_mean: float, ic_std: float, n_obs: int
+) -> Optional[float]:
+    """Two-sided normal-approximation p-value for the IC mean.
+
+    H0: true IC == 0. Uses t = ic_mean / (ic_std / sqrt(n_obs)).
+    Returns None when the inputs cannot support a test.
+    """
+    if n_obs is None or n_obs < 3 or ic_std is None or ic_std <= 0:
+        return None
+    t_stat = ic_mean / (ic_std / np.sqrt(n_obs))
+    p = 2.0 * (1.0 - _norm_cdf(abs(t_stat)))
+    return float(min(max(p, 0.0), 1.0))
+
+
+def _norm_cdf(x: float) -> float:
+    """Standard normal CDF via erf (no scipy dependency)."""
+    from math import erf, sqrt
+
+    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+
 
 @dataclass
 class GateVerdict:
@@ -245,8 +269,26 @@ class ValidationGate:
     def batch_evaluate(
         self,
         factors: list[dict[str, Any]],
+        *,
+        multiple_testing: Optional[str] = None,
+        n_trials: Optional[int] = None,
+        alpha: float = 0.05,
     ) -> list[GateVerdict]:
-        """Evaluate multiple factors at once."""
+        """Evaluate multiple factors at once.
+
+        Args:
+            factors: list of per-factor metric dicts (see evaluate()).
+            multiple_testing: None (off, backward compatible), "fdr_bh" or
+                "bonferroni". When set, an additional
+                ``ic_significance_corrected`` gate is applied to every factor
+                whose IC p-value can be computed (needs ``n_observations`` and
+                a positive ``ic_std``), guarding the batch against false
+                positives from testing many factors at once.
+            n_trials: effective number of simultaneous tests. Defaults to
+                len(factors). Pass a larger number to account for variants
+                tried and silently discarded before this batch.
+            alpha: family-wise / FDR significance level.
+        """
         results = []
         for f in factors:
             verdict = self.evaluate(
@@ -261,7 +303,81 @@ class ValidationGate:
                 segment_consistency=f.get("segment_consistency"),
             )
             results.append(verdict)
+
+        if multiple_testing in ("fdr_bh", "bonferroni"):
+            self._apply_multiple_testing(
+                factors, results, method=multiple_testing,
+                n_trials=n_trials, alpha=alpha,
+            )
+
         return results
+
+    def _apply_multiple_testing(
+        self,
+        factors: list[dict[str, Any]],
+        verdicts: list[GateVerdict],
+        *,
+        method: str,
+        n_trials: Optional[int],
+        alpha: float,
+    ) -> None:
+        """Attach an IC-significance-corrected gate to each verdict.
+
+        Factors without a computable IC p-value (missing ``n_observations``
+        or non-positive ``ic_std``) skip the corrected gate — they are not
+        penalized, but the correction coverage is reported via the returned
+        gate bookkeeping so callers can see how much of the batch was tested.
+        """
+        pvalues: dict[str, float] = {}
+        idx_by_name: dict[str, int] = {}
+        for i, (f, verdict) in enumerate(zip(factors, verdicts)):
+            p = _ic_two_sided_pvalue(
+                f.get("ic_mean", 0.0), f.get("ic_std", 0.0),
+                f.get("n_observations"),
+            )
+            if p is not None:
+                pvalues[verdict.factor_name] = p
+                idx_by_name[verdict.factor_name] = i
+
+        if not pvalues:
+            return
+
+        effective_trials = max(len(pvalues), n_trials or 0)
+        if effective_trials > len(pvalues):
+            # Pad with the most conservative p-values so the correction
+            # accounts for unrecorded trials (variants tried and dropped).
+            pad = {f"_unrecorded_trial_{j}": 1.0
+                   for j in range(effective_trials - len(pvalues))}
+            correction_input = {**pvalues, **pad}
+        else:
+            correction_input = pvalues
+
+        corrected = multiple_testing_correction(
+            correction_input, method=method, alpha=alpha
+        )
+
+        for name, i in idx_by_name.items():
+            verdict = verdicts[i]
+            adj_p = corrected["adjusted_pvalues"][name]
+            sig = corrected["significant"][name]
+            verdict.gates["ic_significance_corrected"] = bool(sig)
+            if sig:
+                verdict.pass_reasons.append(
+                    f"IC significance survives {method} correction "
+                    f"(adjusted p={adj_p:.4f}, m={effective_trials})"
+                )
+            else:
+                verdict.fail_reasons.append(
+                    f"IC p={pvalues[name]:.4f} no longer significant after "
+                    f"{method} correction over {effective_trials} trials "
+                    f"(adjusted p={adj_p:.4f})"
+                )
+
+            # Recompute the pass ratio with the corrected gate included.
+            passed_gates = sum(1 for v in verdict.gates.values() if v)
+            applicable = len(verdict.gates)
+            if applicable > 0:
+                verdict.passed = passed_gates / applicable >= self.MIN_GATE_PASS_RATIO
 
     def summary_markdown(self, verdicts: list[GateVerdict]) -> str:
         """Render batch results as markdown table."""
