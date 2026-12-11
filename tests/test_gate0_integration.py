@@ -1,0 +1,146 @@
+"""Integration tests: the official validation entry blocks Gate 0 failures.
+
+These tests prove that ``execute_validation`` — the entry used by the
+``validate`` CLI command and the batch driver — rejects submissions whose
+factor expression references future data, and routes submissions with
+missing or insufficient integrity evidence to ``needs_human`` instead of
+letting them reach statistical evaluation.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import yaml
+
+from research_core.factor_lab.deterministic_validation import execute_validation
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO_ROOT / "configs" / "validation_gates.yaml"
+
+LOOKAHEAD_EXPRESSION = "Ref(Ref($close, 1), -2) / $close - 1"
+
+
+def _config_in_tmp(tmp_path: Path, test_config: dict) -> Path:
+    config = copy.deepcopy(test_config)
+    config["output"]["root"] = str(tmp_path / "gate0_runs")
+    config["data"]["cache_enabled"] = False
+    path = tmp_path / "gate0_gates.yaml"
+    path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_lookahead_submission_is_rejected_before_statistics(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    config_path = _config_in_tmp(tmp_path, test_config)
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_expression=LOOKAHEAD_EXPRESSION,
+    )
+
+    assert result["status"] == "rejected"
+    assert "gate0_data_integrity" in result["failed_gates"]
+    assert result["integrity"]["status"] == "fail"
+    fragments = [
+        issue["details"]["fragment"]
+        for issue in result["integrity"]["issues"]
+        if issue["code"] == "LOOKAHEAD_EXPRESSION"
+    ]
+    assert "Ref(Ref($close, 1), -2)" in fragments
+    # The rejected payload is persisted for audit; no statistical run happened.
+    assert "artifacts" not in result
+    assert result["reason"] == "Gate 0 data-integrity check failed"
+
+
+def test_missing_required_evidence_routes_to_needs_human(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    config_path = _config_in_tmp(tmp_path, test_config)
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_required=True,
+    )
+
+    assert result["status"] == "needs_human"
+    assert "Gate 0" in result["reason"]
+    assert result["integrity"]["status"] == "not_applicable"
+    needs_human = json.loads(Path(result["artifact"]).read_text(encoding="utf-8"))
+    assert needs_human["status"] == "needs_human"
+
+
+def test_pit_violation_submission_is_rejected(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    config_path = _config_in_tmp(tmp_path, test_config)
+    # Announcement dated AFTER the panel's first as-of dates: any factor row
+    # before 2014-06-01 uses not-yet-announced data.
+    announcement_df = pd.DataFrame(
+        {
+            "code": synthetic_panel["code"].unique(),
+            "announcement_date": pd.Timestamp("2014-06-01"),
+        }
+    )
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] == "rejected"
+    assert "gate0_data_integrity" in result["failed_gates"]
+    codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_VIOLATION" in codes
+
+
+def test_clean_evidence_lets_validation_proceed(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    config_path = _config_in_tmp(tmp_path, test_config)
+    # All announcements known before the panel starts: Gate 0 passes and the
+    # run continues into statistical evaluation.
+    announcement_df = pd.DataFrame(
+        {
+            "code": synthetic_panel["code"].unique(),
+            "announcement_date": pd.Timestamp("2013-12-31"),
+        }
+    )
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] in {"validated", "rejected"}
+    assert "gate0_data_integrity" not in result.get("failed_gates", [])
+    assert result["manifest"]["gate0_data_integrity"]["status"] == "pass"
+
+
+def test_default_call_without_integrity_inputs_is_unchanged(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    config_path = _config_in_tmp(tmp_path, test_config)
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+    )
+
+    assert result["status"] in {"validated", "rejected", "needs_human"}
+    assert "gate0_data_integrity" not in result.get("failed_gates", [])
+    assert "gate0_data_integrity" not in result["manifest"]

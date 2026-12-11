@@ -8,24 +8,121 @@ untrustworthy information set; IC/IR numbers computed afterwards are noise.
 Three checks:
   1. Point-in-time alignment: factor values must only use data announced
      on or before the factor's as-of date (announcement lag respected).
+     When factor rows reference a specific announcement version, the check
+     is performed against that exact (security, version) pair, not just the
+     security.
   2. Look-ahead expression scan: qlib-style expressions must not reference
-     future bars (negative Ref offsets).
+     future bars (negative Ref offsets), including Ref calls nested inside
+     other operators.
   3. Survivorship: delisted tickers must remain in the historical universe.
 
-Agent-friendly: run_integrity_checks() -> IntegrityReport with pass/fail
-and actionable issue list, same style as validation_gate.GateVerdict.
+Every report carries a four-way status so reviewers can tell "verified
+clean" apart from "could not verify":
+
+  - "fail":                  at least one blocker issue (submission blocked).
+  - "insufficient_evidence": a check was requested but the evidence needed to
+                             run it is missing or incomplete.
+  - "pass":                  checks ran, no blockers, evidence sufficient.
+  - "not_applicable":        no check inputs were provided at all.
+
+Agent-friendly: run_integrity_checks() -> IntegrityReport with status,
+pass/fail and actionable issue list, same style as validation_gate.GateVerdict.
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import pandas as pd
 
-# Negative Ref offsets look into the future, e.g. Ref($close, -5).
-_NEGATIVE_REF = re.compile(r"Ref\s*\(\s*\$\w+\s*,\s*-\s*\d+\s*\)")
+# Status values for IntegrityReport.status.
+STATUS_PASS = "pass"
+STATUS_FAIL = "fail"
+STATUS_INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+STATUS_NOT_APPLICABLE = "not_applicable"
+
+# Default column expected on both frames when factor rows reference a
+# specific announcement version (e.g. quarterly reports: initial vs restated).
+DEFAULT_VERSION_COL = "announcement_version"
+
+
+def _split_top_level_args(inner: str) -> list[str]:
+    """Split a call's inner text on commas that are not nested in parens."""
+    args: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in inner:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        if ch == "," and depth == 0:
+            args.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    args.append("".join(buf).strip())
+    return args
+
+
+def _find_ref_calls(expression: str) -> list[tuple[str, list[str]]]:
+    """Return ``(call_text, top_level_args)`` for every ``Ref(...)`` call.
+
+    Walks balanced parentheses, so Ref calls nested inside other operators
+    are found as well. Unbalanced input yields whatever is parseable.
+    """
+    calls: list[tuple[str, list[str]]] = []
+    text = expression or ""
+    i = 0
+    while i < len(text):
+        idx = text.find("Ref", i)
+        if idx < 0:
+            break
+        i = idx + len("Ref")
+        # Skip when "Ref" is the tail of a longer identifier (e.g. MyRef).
+        if idx > 0 and (text[idx - 1].isalnum() or text[idx - 1] in "_$"):
+            continue
+        j = i
+        while j < len(text) and text[j].isspace():
+            j += 1
+        if j >= len(text) or text[j] != "(":
+            continue
+        depth = 0
+        close = -1
+        for k in range(j, len(text)):
+            if text[k] == "(":
+                depth += 1
+            elif text[k] == ")":
+                depth -= 1
+                if depth == 0:
+                    close = k
+                    break
+        if close < 0:
+            break
+        args = _split_top_level_args(text[j + 1 : close])
+        calls.append((text[idx : close + 1], args))
+        # Recurse into the arguments to catch nested Ref calls.
+        for arg in args:
+            calls.extend(_find_ref_calls(arg))
+        i = close + 1
+    return calls
+
+
+def _is_negative_offset(text: str) -> bool:
+    stripped = (text or "").strip()
+    if not stripped.startswith("-"):
+        return False
+    return stripped[1:].strip().isdigit()
+
+
+def _negative_ref_fragments(expression: str) -> list[str]:
+    """Return every Ref(...) call whose offset argument is negative."""
+    fragments: list[str] = []
+    for call_text, args in _find_ref_calls(expression):
+        if len(args) >= 2 and _is_negative_offset(args[1]):
+            fragments.append(call_text)
+    return fragments
 
 
 @dataclass
@@ -53,6 +150,7 @@ class IntegrityReport:
     factor_name: str
     passed: bool = True
     issues: list[IntegrityIssue] = field(default_factory=list)
+    status: str = STATUS_NOT_APPLICABLE
 
     @property
     def blockers(self) -> list[IntegrityIssue]:
@@ -62,20 +160,25 @@ class IntegrityReport:
         return {
             "factor_name": self.factor_name,
             "passed": self.passed,
+            "status": self.status,
             "issues": [i.to_dict() for i in self.issues],
         }
 
 
 def check_lookahead_expression(expression: str) -> list[IntegrityIssue]:
-    """Scan a qlib-style factor expression for future references."""
+    """Scan a qlib-style factor expression for future references.
+
+    Detects negative ``Ref`` offsets at any nesting depth, e.g.
+    ``Ref($close, -5)`` as well as ``Ref(Ref($close, 1), -2)``.
+    """
     issues: list[IntegrityIssue] = []
-    for match in _NEGATIVE_REF.finditer(expression or ""):
+    for fragment in _negative_ref_fragments(expression or ""):
         issues.append(
             IntegrityIssue(
                 code="LOOKAHEAD_EXPRESSION",
                 severity="blocker",
-                message=f"表达式引用了未来数据: {match.group(0)}",
-                details={"expression": expression, "fragment": match.group(0)},
+                message=f"表达式引用了未来数据: {fragment}",
+                details={"expression": expression, "fragment": fragment},
             )
         )
     return issues
@@ -83,38 +186,98 @@ def check_lookahead_expression(expression: str) -> list[IntegrityIssue]:
 
 def check_point_in_time(
     factor_df: pd.DataFrame,
-    announcement_df: pd.DataFrame,
+    announcement_df: Optional[pd.DataFrame],
     *,
     as_of_col: str = "as_of_date",
     code_col: str = "code",
     announce_col: str = "announcement_date",
-) -> list[IntegrityIssue]:
+    version_col: Optional[str] = None,
+) -> tuple[list[IntegrityIssue], bool]:
     """
     Verify every factor row's underlying announcement was known at as-of time.
 
     factor_df:       long panel with as_of_date + code (+ factor columns).
-    announcement_df: one row per (code, announcement) with the announce date.
+                     May also carry ``version_col`` naming the exact
+                     announcement version each row relies on.
+    announcement_df: one row per (code[, version]) with the announce date.
+    version_col:     column holding the referenced announcement version.
+                     Defaults to ``announcement_version`` when present on
+                     both frames; pass an explicit name to force version
+                     matching, or a name absent from the frames to keep
+                     code-only matching.
+
+    Returns ``(issues, evidence_sufficient)``. ``evidence_sufficient`` is
+    False when the announcement evidence is missing entirely or no factor
+    row could be matched to an announcement — the caller should then
+    classify the result as insufficient evidence rather than a clean pass.
     """
     issues: list[IntegrityIssue] = []
-    if factor_df.empty or announcement_df.empty:
-        return issues
+    if factor_df is None or factor_df.empty:
+        return issues, True
+    if announcement_df is None or announcement_df.empty:
+        issues.append(
+            IntegrityIssue(
+                code="PIT_EVIDENCE_MISSING",
+                severity="warning",
+                message="缺少公告日期数据，无法核对时点（证据不足）",
+                details={"n_factor_rows": int(len(factor_df))},
+            )
+        )
+        return issues, False
 
-    merged = factor_df.merge(announcement_df, on=code_col, how="left")
+    if version_col is not None and not (
+        version_col in factor_df.columns and version_col in announcement_df.columns
+    ):
+        # Requested version matching is impossible with the given frames:
+        # the referenced versions cannot be verified -> insufficient evidence.
+        issues.append(
+            IntegrityIssue(
+                code="PIT_EVIDENCE_MISSING",
+                severity="warning",
+                message=f"公告数据缺少版本列 {version_col}，无法按版本核对时点（证据不足）",
+                details={"version_col": version_col},
+            )
+        )
+        return issues, False
+
+    use_versions = False
+    if version_col is not None:
+        use_versions = True
+    elif (
+        DEFAULT_VERSION_COL in factor_df.columns
+        and DEFAULT_VERSION_COL in announcement_df.columns
+    ):
+        use_versions = True
+        version_col = DEFAULT_VERSION_COL
+
+    merge_keys = [code_col, version_col] if use_versions else [code_col]
+    evidence_ok = True
+    merged = factor_df.merge(announcement_df, on=merge_keys, how="left")
     missing = merged[merged[announce_col].isna()]
     if not missing.empty:
-        n_codes = missing[code_col].nunique()
+        evidence_ok = False
+        n_keys = missing[merge_keys].drop_duplicates().shape[0]
+        detail: dict[str, Any] = {
+            "codes": sorted(missing[code_col].astype(str).unique())[:20],
+        }
+        if use_versions:
+            detail["versions"] = sorted(missing[version_col].astype(str).unique())[:20]
         issues.append(
             IntegrityIssue(
                 code="PIT_MISSING_ANNOUNCEMENT",
                 severity="warning",
-                message=f"{n_codes} 只股票缺少公告日期，无法核对时点",
-                details={"codes": sorted(missing[code_col].unique())[:20]},
+                message=(
+                    f"{n_keys} 组"
+                    + ("（股票, 公告版本）" if use_versions else "只股票")
+                    + "缺少公告日期，无法核对时点（证据不足）"
+                ),
+                details=detail,
             )
         )
 
     known = merged.dropna(subset=[announce_col])
     if known.empty:
-        return issues
+        return issues, False
 
     as_of = pd.to_datetime(known[as_of_col])
     announced = pd.to_datetime(known[announce_col])
@@ -135,7 +298,7 @@ def check_point_in_time(
                 },
             )
         )
-    return issues
+    return issues, evidence_ok
 
 
 def check_survivorship(
@@ -168,22 +331,67 @@ def run_integrity_checks(
     announcement_df: Optional[pd.DataFrame] = None,
     universe_codes: Optional[set[str]] = None,
     delisted_codes: Optional[set[str]] = None,
+    version_col: Optional[str] = None,
 ) -> IntegrityReport:
-    """Run all applicable integrity checks and return a single report."""
+    """Run all applicable integrity checks and return a single report.
+
+    The report ``status`` distinguishes four outcomes:
+
+    - ``fail``: any blocker was found (look-ahead, PIT violation or
+      survivorship gap).
+    - ``insufficient_evidence``: a check was requested but its evidence is
+      missing — e.g. factor rows were given without any announcement data,
+      or no factor row could be matched to an announcement.
+    - ``pass``: checks ran, no blockers, evidence sufficient.
+    - ``not_applicable``: no check inputs were provided.
+    """
     issues: list[IntegrityIssue] = []
+    checks_requested = 0
+    evidence_sufficient = True
 
     if expression is not None:
+        checks_requested += 1
         issues.extend(check_lookahead_expression(expression))
 
-    if factor_df is not None and announcement_df is not None:
-        issues.extend(check_point_in_time(factor_df, announcement_df))
+    if factor_df is not None:
+        checks_requested += 1
+        pit_issues, pit_evidence_ok = check_point_in_time(
+            factor_df,
+            announcement_df,
+            version_col=version_col,
+        )
+        issues.extend(pit_issues)
+        if not pit_evidence_ok:
+            evidence_sufficient = False
 
-    if universe_codes is not None and delisted_codes is not None:
-        issues.extend(check_survivorship(universe_codes, delisted_codes))
+    if universe_codes is not None or delisted_codes is not None:
+        checks_requested += 1
+        if universe_codes is None or delisted_codes is None:
+            evidence_sufficient = False
+            issues.append(
+                IntegrityIssue(
+                    code="SURVIVORSHIP_EVIDENCE_MISSING",
+                    severity="warning",
+                    message="退市名单或历史股票池缺失，无法核对幸存者偏差（证据不足）",
+                    details={},
+                )
+            )
+        else:
+            issues.extend(check_survivorship(universe_codes, delisted_codes))
 
     blockers = [i for i in issues if i.severity == "blocker"]
+    if checks_requested == 0:
+        status = STATUS_NOT_APPLICABLE
+    elif blockers:
+        status = STATUS_FAIL
+    elif not evidence_sufficient:
+        status = STATUS_INSUFFICIENT_EVIDENCE
+    else:
+        status = STATUS_PASS
+
     return IntegrityReport(
         factor_name=factor_name,
-        passed=not blockers,
+        passed=status == STATUS_PASS,
         issues=issues,
+        status=status,
     )

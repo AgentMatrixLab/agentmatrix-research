@@ -5,6 +5,10 @@ from __future__ import annotations
 import pandas as pd
 
 from research_core.factor_lab.data_integrity import (
+    STATUS_FAIL,
+    STATUS_INSUFFICIENT_EVIDENCE,
+    STATUS_NOT_APPLICABLE,
+    STATUS_PASS,
     check_lookahead_expression,
     check_point_in_time,
     check_survivorship,
@@ -38,7 +42,8 @@ def test_pit_violation_detected():
             ),
         }
     )
-    issues = check_point_in_time(factor_df, announcement_df)
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is True
     codes = {i.code for i in issues}
     assert "PIT_VIOLATION" in codes
     blocker = next(i for i in issues if i.code == "PIT_VIOLATION")
@@ -53,7 +58,9 @@ def test_pit_ok_when_announced_before():
     announcement_df = pd.DataFrame(
         {"code": ["000001"], "announcement_date": pd.to_datetime(["2024-01-05"])}
     )
-    assert check_point_in_time(factor_df, announcement_df) == []
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert issues == []
+    assert evidence_ok is True
 
 
 def test_survivorship_gap_detected():
@@ -83,3 +90,205 @@ def test_report_fails_on_any_blocker():
     )
     assert not report.passed
     assert len(report.blockers) == 2
+
+
+# ── Nested Ref look-ahead ─────────────────────────────────────────────
+
+
+def test_nested_ref_future_reference_detected():
+    """Ref(Ref($close, 1), -2) reaches 1 day into the future via nesting."""
+    issues = check_lookahead_expression("Ref(Ref($close, 1), -2) / $close - 1")
+    assert len(issues) == 1
+    assert issues[0].code == "LOOKAHEAD_EXPRESSION"
+    assert issues[0].details["fragment"] == "Ref(Ref($close, 1), -2)"
+
+
+def test_nested_ref_inside_operator_detected():
+    issues = check_lookahead_expression("Mean(Ref($close, -1), 5)")
+    assert len(issues) == 1
+    assert issues[0].details["fragment"] == "Ref($close, -1)"
+
+
+def test_nested_ref_outer_offset_detected():
+    """The negative offset sits on the outer call, inner call is clean."""
+    issues = check_lookahead_expression("Ref(Mean($close, 5), -3)")
+    assert len(issues) == 1
+    assert issues[0].details["fragment"] == "Ref(Mean($close, 5), -3)"
+
+
+def test_inner_negative_ref_under_clean_outer_detected():
+    """Outer Ref is clean, but the inner one looks into the future."""
+    issues = check_lookahead_expression("Ref(Ref($close, -5), 3)")
+    assert len(issues) == 1
+    assert issues[0].details["fragment"] == "Ref($close, -5)"
+
+
+def test_nested_positive_refs_allowed():
+    assert check_lookahead_expression("Ref(Ref($close, 5), 3) / $close - 1") == []
+
+
+def test_ref_like_identifier_not_flagged():
+    assert check_lookahead_expression("MyRef($close, -5) / $close") == []
+
+
+# ── Version-aware point-in-time ───────────────────────────────────────
+
+
+def test_pit_version_mismatch_is_insufficient_evidence():
+    """Factor rows reference announcement versions; a version absent from
+    the announcement table cannot be verified."""
+    factor_df = pd.DataFrame(
+        {
+            "code": ["000001", "000001"],
+            "announcement_version": ["2023Q4", "2024Q1"],
+            "as_of_date": pd.to_datetime(["2024-02-01", "2024-05-01"]),
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["000001", "000001"],
+            "announcement_version": ["2023Q4", "2023Q3"],
+            "announcement_date": pd.to_datetime(["2024-01-05", "2023-10-20"]),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_MISSING_ANNOUNCEMENT" in codes
+    missing = next(i for i in issues if i.code == "PIT_MISSING_ANNOUNCEMENT")
+    assert missing.severity == "warning"
+    assert missing.details["versions"] == ["2024Q1"]
+
+
+def test_pit_version_violation_detected_against_referenced_version():
+    """The violation is judged against the version the factor references,
+    not the security's earliest announcement."""
+    factor_df = pd.DataFrame(
+        {
+            "code": ["000001"],
+            "announcement_version": ["2024Q1"],
+            "as_of_date": pd.to_datetime(["2024-02-01"]),
+        }
+    )
+    # 2024Q1 was announced 2024-03-02 (after as-of) but 2023Q4 was earlier.
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["000001", "000001"],
+            "announcement_version": ["2024Q1", "2023Q4"],
+            "announcement_date": pd.to_datetime(["2024-03-02", "2024-01-05"]),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is True
+    assert len(issues) == 1
+    assert issues[0].code == "PIT_VIOLATION"
+
+
+def test_pit_version_clean_pass():
+    factor_df = pd.DataFrame(
+        {
+            "code": ["000001"],
+            "announcement_version": ["2023Q4"],
+            "as_of_date": pd.to_datetime(["2024-02-01"]),
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["000001"],
+            "announcement_version": ["2023Q4"],
+            "announcement_date": pd.to_datetime(["2024-01-05"]),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert issues == []
+    assert evidence_ok is True
+
+
+def test_pit_code_only_matching_still_works():
+    factor_df = pd.DataFrame(
+        {"code": ["000001"], "as_of_date": pd.to_datetime(["2024-02-01"])}
+    )
+    announcement_df = pd.DataFrame(
+        {"code": ["000001"], "announcement_date": pd.to_datetime(["2024-01-05"])}
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert issues == []
+    assert evidence_ok is True
+
+
+def test_pit_missing_announcement_data_is_insufficient_evidence():
+    factor_df = pd.DataFrame(
+        {"code": ["000001"], "as_of_date": pd.to_datetime(["2024-02-01"])}
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, None)
+    assert evidence_ok is False
+    assert issues[0].code == "PIT_EVIDENCE_MISSING"
+    assert issues[0].severity == "warning"
+
+
+# ── Four-way status classification ────────────────────────────────────
+
+
+def test_report_status_not_applicable_without_inputs():
+    report = run_integrity_checks("no_inputs")
+    assert report.status == STATUS_NOT_APPLICABLE
+    assert not report.passed
+
+
+def test_report_status_pass_requires_sufficient_evidence():
+    report = run_integrity_checks(
+        "clean",
+        expression="Ref($close, 20) / $close - 1",
+        universe_codes={"000001"},
+        delisted_codes=set(),
+    )
+    assert report.status == STATUS_PASS
+    assert report.passed
+
+
+def test_report_status_fail_on_blocker():
+    report = run_integrity_checks(
+        "bad",
+        expression="Ref(Ref($close, 1), -2)",
+        universe_codes={"000001"},
+        delisted_codes=set(),
+    )
+    assert report.status == STATUS_FAIL
+    assert not report.passed
+
+
+def test_report_status_insufficient_evidence_without_announcements():
+    factor_df = pd.DataFrame(
+        {"code": ["000001"], "as_of_date": pd.to_datetime(["2024-02-01"])}
+    )
+    report = run_integrity_checks(
+        "no_evidence", factor_df=factor_df, announcement_df=None
+    )
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert not report.passed
+
+
+def test_report_status_insufficient_evidence_on_partial_versions():
+    factor_df = pd.DataFrame(
+        {
+            "code": ["000001", "000002"],
+            "announcement_version": ["2023Q4", "2024Q1"],
+            "as_of_date": pd.to_datetime(["2024-02-01", "2024-05-01"]),
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["000001", "000002"],
+            "announcement_version": ["2023Q4", "2023Q4"],
+            "announcement_date": pd.to_datetime(["2024-01-05", "2024-01-05"]),
+        }
+    )
+    report = run_integrity_checks("partial", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert not report.passed
+
+
+def test_report_status_insufficient_evidence_on_half_survivorship_inputs():
+    report = run_integrity_checks("half_survivorship", universe_codes={"000001"})
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert not report.passed

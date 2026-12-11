@@ -1112,6 +1112,13 @@ def execute_validation(
     extra_manifest: dict[str, Any] | None = None,
     segment: str = "oos",
     base_window_override: int | None = None,
+    integrity_expression: str | None = None,
+    announcement_df: pd.DataFrame | None = None,
+    announcement_version_col: str | None = None,
+    integrity_factor_df: pd.DataFrame | None = None,
+    universe_codes: set[str] | None = None,
+    delisted_codes: set[str] | None = None,
+    integrity_required: bool = False,
 ) -> dict[str, Any]:
     if segment not in SEGMENTS:
         raise ValueError(f"segment must be one of {SEGMENTS}, got {segment!r}")
@@ -1157,6 +1164,63 @@ def execute_validation(
             }
         else:
             loaded_panel, loaded_metadata = RQDataPanelLoader(config).load(factor_id)
+
+        # ── Gate 0: data-integrity checks (point-in-time, look-ahead,
+        # survivorship). Runs BEFORE any statistical evaluation: a failing
+        # or evidence-less submission is blocked here, because IC/IR numbers
+        # computed on an untrustworthy information set are noise.
+        integrity_inputs_given = any(
+            value is not None
+            for value in (
+                integrity_expression,
+                announcement_df,
+                universe_codes,
+                delisted_codes,
+            )
+        )
+        if integrity_inputs_given or integrity_required:
+            from research_core.factor_lab.data_integrity import run_integrity_checks
+
+            pit_factor_df = integrity_factor_df
+            if pit_factor_df is None and announcement_df is not None:
+                # Default as-of rows: the factor value at each panel date may
+                # only use announcements announced on or before that date.
+                pit_factor_df = loaded_panel.rename(columns={"date": "as_of_date"})[
+                    ["as_of_date", "code"]
+                ]
+            integrity_report = run_integrity_checks(
+                factor_id,
+                expression=integrity_expression,
+                factor_df=pit_factor_df,
+                announcement_df=announcement_df,
+                universe_codes=universe_codes,
+                delisted_codes=delisted_codes,
+                version_col=announcement_version_col,
+            )
+            if integrity_report.status == "fail":
+                rejected = {
+                    "status": "rejected",
+                    "factor_id": factor_id,
+                    "failed_gates": ["gate0_data_integrity"],
+                    "reason": "Gate 0 data-integrity check failed",
+                    "integrity": integrity_report.to_dict(),
+                }
+                _write_json(paths.result, rejected, precision=precision)
+                return rejected
+            if integrity_report.status in ("insufficient_evidence", "not_applicable"):
+                needs_human = {
+                    "status": "needs_human",
+                    "factor_id": factor_id,
+                    "reason": (
+                        "Gate 0 data-integrity evidence missing or insufficient"
+                    ),
+                    "integrity": integrity_report.to_dict(),
+                }
+                _write_json(paths.needs_human, needs_human, precision=precision)
+                return {**needs_human, "artifact": str(paths.needs_human)}
+            # status == "pass": record the report and continue.
+            panel_provenance["gate0_data_integrity"] = integrity_report.to_dict()
+
         result, data_snapshot_hash = validate_panel(
             loaded_panel,
             factor_id,
