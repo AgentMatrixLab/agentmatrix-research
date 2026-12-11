@@ -278,3 +278,92 @@ def test_insufficient_stocks_after_mask_skips_only_that_date() -> None:
     assert result.n_dates_skipped == 1
     assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates
     assert result.skip_reasons == {"insufficient_stocks": 1}
+
+
+def _object_na_returns_panel(candidate_df: pd.DataFrame, row_index: int) -> pd.DataFrame:
+    """Same panel with next_return as object dtype holding pd.NA in one row."""
+    obj = candidate_df.copy()
+    obj["next_return"] = obj["next_return"].astype(object)
+    obj.loc[obj.index[row_index], "next_return"] = pd.NA
+    return obj
+
+
+@pytest.mark.parametrize("representation", ["object", "nullable_float64"])
+def test_pd_na_returns_match_row_dropped_control(representation) -> None:
+    """A returns column carrying pd.NA must give the same result whether it
+    is stored as object dtype or nullable Float64, and both must match a
+    control with that row explicitly removed (abs error <= 1e-8)."""
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    target = candidate_df.index[0]
+
+    if representation == "object":
+        injected = _object_na_returns_panel(candidate_df, 0)
+    else:
+        injected = candidate_df.copy()
+        injected["next_return"] = injected["next_return"].astype("Float64")
+        injected.loc[injected.index[0], "next_return"] = pd.NA
+
+    control = incremental_factor_evaluation(
+        candidate_df.drop(index=[target]), {"existing": existing_df.drop(index=[target])}
+    )
+    result = incremental_factor_evaluation(injected, {"existing": existing_df})
+
+    # Reference value from the control computation (not hardcoded).
+    assert control.incremental_mean_rank_ic == pytest.approx(0.3473015873, abs=1e-8)
+    assert result.n_dates_used == control.n_dates_used == 30
+    assert result.n_dates_skipped == control.n_dates_skipped == 0
+    assert abs(result.raw_mean_rank_ic - control.raw_mean_rank_ic) <= 1e-8
+    assert abs(result.incremental_mean_rank_ic - control.incremental_mean_rank_ic) <= 1e-8
+
+
+def test_non_numeric_returns_whole_day_is_empty_returns() -> None:
+    """A whole day of non-numeric return strings coerces to NaN and must be
+    reported as empty_returns, not no_overlap."""
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    bad_date = candidate_df["date"].iloc[7]
+    candidate_df = candidate_df.copy()
+    returns = candidate_df["next_return"].astype(object)
+    returns[candidate_df["date"] == bad_date] = "oops"
+    candidate_df["next_return"] = returns
+
+    result = incremental_factor_evaluation(candidate_df, {"existing": existing_df})
+
+    assert result.n_candidate_dates == 30
+    assert result.n_dates_used == 29
+    assert result.n_dates_skipped == 1
+    assert result.skip_reasons.get("empty_returns") == 1
+    assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates
+
+
+def test_all_inf_returns_date_is_empty_returns() -> None:
+    """A whole day of non-finite returns is empty_returns, not no_overlap."""
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    bad_date = candidate_df["date"].iloc[2]
+    candidate_df = candidate_df.copy()
+    candidate_df.loc[candidate_df["date"] == bad_date, "next_return"] = np.inf
+
+    result = incremental_factor_evaluation(candidate_df, {"existing": existing_df})
+
+    assert result.n_dates_used == 29
+    assert result.n_dates_skipped == 1
+    assert result.skip_reasons.get("empty_returns") == 1
+    assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates
+
+
+def test_mask_exactly_reaching_min_stocks_still_uses_the_date() -> None:
+    """When the finite mask leaves exactly min_stocks rows on a date, that
+    date is still used (not skipped as insufficient_stocks)."""
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    day = candidate_df["date"].unique()[5]
+    day_mask = candidate_df["date"] == day
+    # Keep exactly min_stocks = 3 rows on that date.
+    drop_idx = candidate_df.index[day_mask][3:]
+    candidate_df = candidate_df.drop(index=drop_idx)
+    existing_df = existing_df.drop(index=drop_idx)
+
+    result = incremental_factor_evaluation(candidate_df, {"existing": existing_df})
+
+    assert result.n_candidate_dates == 30
+    assert result.n_dates_used == 30
+    assert result.n_dates_skipped == 0
+    assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates

@@ -445,6 +445,16 @@ def incremental_factor_evaluation(
             warnings=["No overlapping (date, code) rows between candidate and existing factors"],
         )
 
+    # Coerce factor and return columns to numeric ONCE, before any per-date
+    # check: object columns holding pd.NA (or non-numeric strings) and
+    # nullable Float64 columns must behave exactly like float64 + NaN, so
+    # the finite mask below — not the dtype — decides which rows are usable.
+    # Non-numeric values coerce to NaN and are dropped by the finite mask;
+    # ±inf survives coercion and is dropped there too.
+    numeric_cols = factor_cols + [return_col]
+    for col in numeric_cols:
+        merged[col] = pd.to_numeric(merged[col], errors="coerce")
+
     raw_ics: list[float] = []
     incr_ics: list[float] = []
     r_squareds: list[float] = []
