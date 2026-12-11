@@ -1,0 +1,5 @@
+# Development dependencies. Includes the runtime requirements so a single
+# `pip install -r requirements-dev.txt` (or `make install`) yields a complete
+# local environment matching CI.
+-r requirements-factor-lab.txt
+pytest>=8.0
