@@ -106,6 +106,10 @@ class ValidationGate:
     # Weights: how many gates must pass (0-1)
     MIN_GATE_PASS_RATIO = 0.50    # Must pass ≥ 50% of applicable gates
 
+    # Below this many observations the normal-approximation IC p-value is
+    # considered unreliable evidence under multiple-testing correction.
+    MIN_RELIABLE_OBSERVATIONS = 30
+
     def __init__(
         self,
         ic_mean_min: float = IC_MEAN_MIN,
@@ -278,15 +282,23 @@ class ValidationGate:
 
         Args:
             factors: list of per-factor metric dicts (see evaluate()).
+                Each dict may carry a ``trial_id``; otherwise a unique trial
+                ID is derived from the factor's position in the batch.
             multiple_testing: None (off, backward compatible), "fdr_bh" or
                 "bonferroni". When set, an additional
-                ``ic_significance_corrected`` gate is applied to every factor
-                whose IC p-value can be computed (needs ``n_observations`` and
-                a positive ``ic_std``), guarding the batch against false
-                positives from testing many factors at once.
+                ``ic_significance_corrected`` gate is applied and the final
+                conclusion is conservative: a factor may only be marked
+                passed when its IC significance survives the correction.
+                Correction failure, missing evidence (no computable IC
+                p-value) and small-sample unreliability (fewer than
+                ``MIN_RELIABLE_OBSERVATIONS`` observations) all force
+                ``passed=False`` — none of them can be reported as a
+                significant pass.
             n_trials: effective number of simultaneous tests. Defaults to
-                len(factors). Pass a larger number to account for variants
-                tried and silently discarded before this batch.
+                the size of the whole submission batch (``len(factors)``),
+                regardless of how many factors have computable p-values.
+                Pass a larger number to account for variants tried and
+                silently discarded before this batch.
             alpha: family-wise / FDR significance level.
         """
         results = []
@@ -321,33 +333,68 @@ class ValidationGate:
         n_trials: Optional[int],
         alpha: float,
     ) -> None:
-        """Attach an IC-significance-corrected gate to each verdict.
+        """Attach an IC-significance-corrected gate to every verdict.
 
-        Factors without a computable IC p-value (missing ``n_observations``
-        or non-positive ``ic_std``) skip the corrected gate — they are not
-        penalized, but the correction coverage is reported via the returned
-        gate bookkeeping so callers can see how much of the batch was tested.
+        Trials are tracked by unique trial IDs (position-derived unless the
+        caller supplies ``trial_id``), never by factor name, so duplicate
+        names cannot collide or overwrite each other's correction results.
+
+        The default correction covers the ENTIRE submission batch
+        (``len(factors)``), not just the trials with computable p-values.
+
+        Conservative final conclusions: with correction enabled, a verdict
+        may only pass when its corrected gate is significant. Correction
+        failure, missing evidence (no computable IC p-value) and
+        small-sample unreliability all force ``passed=False``.
         """
+        trial_ids: list[str] = []
+        used_ids: set[str] = set()
         pvalues: dict[str, float] = {}
-        idx_by_name: dict[str, int] = {}
+        insufficient: list[Optional[str]] = []  # per-trial evidence reason
+
         for i, (f, verdict) in enumerate(zip(factors, verdicts)):
+            trial_id = f.get("trial_id") or f"trial_{i}"
+            base_id = trial_id
+            suffix = 0
+            while trial_id in used_ids:
+                suffix += 1
+                trial_id = f"{base_id}#{suffix}"
+            used_ids.add(trial_id)
+            trial_ids.append(trial_id)
+
+            n_obs = f.get("n_observations")
+            ic_std = f.get("ic_std", 0.0)
+            if n_obs is None or ic_std is None or ic_std <= 0:
+                insufficient.append(
+                    "missing IC p-value evidence "
+                    "(n_observations or positive ic_std required)"
+                )
+                continue
+            if n_obs < self.MIN_RELIABLE_OBSERVATIONS:
+                insufficient.append(
+                    f"small sample (n={n_obs} < "
+                    f"{self.MIN_RELIABLE_OBSERVATIONS}) — normal-approximation "
+                    "p-value unreliable"
+                )
+                continue
             p = _ic_two_sided_pvalue(
-                f.get("ic_mean", 0.0), f.get("ic_std", 0.0),
-                f.get("n_observations"),
+                f.get("ic_mean", 0.0), ic_std, n_obs
             )
-            if p is not None:
-                pvalues[verdict.factor_name] = p
-                idx_by_name[verdict.factor_name] = i
+            if p is None:
+                insufficient.append("missing IC p-value evidence")
+                continue
+            insufficient.append(None)
+            pvalues[trial_id] = p
 
-        if not pvalues:
-            return
-
-        effective_trials = max(len(pvalues), n_trials or 0)
-        if effective_trials > len(pvalues):
+        # The correction covers the whole submission batch by default, so
+        # factors without computable p-values still tighten the bar for the
+        # ones that are tested.
+        effective_trials = max(len(factors), n_trials or 0)
+        pad_count = effective_trials - len(pvalues)
+        if pad_count > 0:
             # Pad with the most conservative p-values so the correction
             # accounts for unrecorded trials (variants tried and dropped).
-            pad = {f"_unrecorded_trial_{j}": 1.0
-                   for j in range(effective_trials - len(pvalues))}
+            pad = {f"_unrecorded_trial_{j}": 1.0 for j in range(pad_count)}
             correction_input = {**pvalues, **pad}
         else:
             correction_input = pvalues
@@ -356,28 +403,39 @@ class ValidationGate:
             correction_input, method=method, alpha=alpha
         )
 
-        for name, i in idx_by_name.items():
-            verdict = verdicts[i]
-            adj_p = corrected["adjusted_pvalues"][name]
-            sig = corrected["significant"][name]
+        for i, verdict in enumerate(verdicts):
+            trial_id = trial_ids[i]
+            reason = insufficient[i]
+            if reason is not None:
+                verdict.gates["ic_significance_corrected"] = False
+                verdict.fail_reasons.append(
+                    f"IC significance not corrected: {reason}"
+                )
+                verdict.passed = False
+                continue
+
+            adj_p = corrected["adjusted_pvalues"][trial_id]
+            sig = corrected["significant"][trial_id]
             verdict.gates["ic_significance_corrected"] = bool(sig)
             if sig:
                 verdict.pass_reasons.append(
                     f"IC significance survives {method} correction "
                     f"(adjusted p={adj_p:.4f}, m={effective_trials})"
                 )
+                # Recompute the pass ratio with the corrected gate included.
+                passed_gates = sum(1 for v in verdict.gates.values() if v)
+                applicable = len(verdict.gates)
+                if applicable > 0:
+                    verdict.passed = (
+                        passed_gates / applicable >= self.MIN_GATE_PASS_RATIO
+                    )
             else:
                 verdict.fail_reasons.append(
-                    f"IC p={pvalues[name]:.4f} no longer significant after "
+                    f"IC p={pvalues[trial_id]:.4f} no longer significant after "
                     f"{method} correction over {effective_trials} trials "
                     f"(adjusted p={adj_p:.4f})"
                 )
-
-            # Recompute the pass ratio with the corrected gate included.
-            passed_gates = sum(1 for v in verdict.gates.values() if v)
-            applicable = len(verdict.gates)
-            if applicable > 0:
-                verdict.passed = passed_gates / applicable >= self.MIN_GATE_PASS_RATIO
+                verdict.passed = False
 
     def summary_markdown(self, verdicts: list[GateVerdict]) -> str:
         """Render batch results as markdown table."""

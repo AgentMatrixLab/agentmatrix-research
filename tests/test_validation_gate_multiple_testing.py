@@ -97,12 +97,92 @@ def test_n_trials_override_raises_bar():
     assert v_many.gates["ic_significance_corrected"] is False
 
 
-def test_missing_observations_skips_corrected_gate():
+def test_missing_observations_never_passes_under_correction():
+    """Missing evidence must not be reported as a significant pass."""
     factors = [{"name": "no_n", "ic_mean": 0.03, "ic_ir": 0.45, "ic_std": 0.10}]
     gate = ValidationGate()
     verdicts = gate.batch_evaluate(list(factors), multiple_testing="fdr_bh")
+    assert verdicts[0].gates["ic_significance_corrected"] is False
+    # Final conclusion: not a pass.
+    assert verdicts[0].passed is False
+    assert any("not corrected" in r for r in verdicts[0].fail_reasons)
+
+
+def test_small_sample_never_passes_under_correction():
+    """A strong-looking IC on a tiny sample is unreliable, not significant."""
+    factors = [_factor("tiny", ic_mean=0.05, n_obs=10)]
+    gate = ValidationGate()
+    verdicts = gate.batch_evaluate(list(factors), multiple_testing="bonferroni")
+    assert verdicts[0].gates["ic_significance_corrected"] is False
+    assert verdicts[0].passed is False
+    assert any("small sample" in r for r in verdicts[0].fail_reasons)
+
+
+def test_small_sample_passes_without_correction():
+    """Without correction the behaviour is unchanged (backward compatible)."""
+    factors = [_factor("tiny", ic_mean=0.05, n_obs=10)]
+    gate = ValidationGate()
+    verdicts = gate.batch_evaluate(list(factors))
+    assert verdicts[0].passed is True
     assert "ic_significance_corrected" not in verdicts[0].gates
-    assert verdicts[0].passed
+
+
+def test_duplicate_names_map_back_by_unique_trial_id():
+    """Two factors sharing a name must not overwrite each other's results."""
+    factors = [
+        _factor("alpha", ic_mean=0.05),      # strong: survives correction
+        _factor("alpha", ic_mean=0.0127),    # weak: p ~ 0.046, fails x2 correction
+    ]
+    gate = ValidationGate()
+    verdicts = gate.batch_evaluate(list(factors), multiple_testing="bonferroni")
+    # Position 0 keeps the strong factor's verdict, position 1 the weak one.
+    assert verdicts[0].gates["ic_significance_corrected"] is True
+    assert verdicts[0].passed is True
+    assert verdicts[1].gates["ic_significance_corrected"] is False
+    assert verdicts[1].passed is False
+    assert any("no longer significant" in r for r in verdicts[1].fail_reasons)
+
+
+def test_duplicate_trial_ids_are_made_unique():
+    """Caller-supplied colliding trial IDs cannot merge two trials into one."""
+    factors = [
+        _factor("a", ic_mean=0.05, trial_id="same"),
+        _factor("b", ic_mean=0.05, trial_id="same"),
+    ]
+    gate = ValidationGate()
+    verdicts = gate.batch_evaluate(list(factors), multiple_testing="bonferroni")
+    # Two distinct trials were corrected (m=2), both strong enough to survive.
+    assert all(v.gates["ic_significance_corrected"] for v in verdicts)
+    assert all(v.passed for v in verdicts)
+
+
+def test_correction_failure_forces_final_fail():
+    """A factor that passes raw gates but fails correction is finally failed."""
+    factors = [_factor(f"weak_{i}", ic_mean=0.0205) for i in range(50)]
+    gate = ValidationGate()
+    verdicts = gate.batch_evaluate(list(factors), multiple_testing="bonferroni")
+    assert all(v.passed is False for v in verdicts)
+
+
+def test_default_trials_cover_whole_batch_not_only_pvalued_factors():
+    """Factors without p-value evidence still count against the batch.
+
+    10 testable factors (p ~ 1.3e-3 each) inside a 50-factor submission:
+    counting only testable trials (m=10) would let them pass Bonferroni
+    (1.3e-3 x 10 = 0.013 < 0.05); counting the whole batch (m=50) must not
+    (1.3e-3 x 50 = 0.066 > 0.05).
+    """
+    testable = [_factor(f"t{i}", ic_mean=0.0203) for i in range(10)]
+    untestable = [
+        {"name": f"u{i}", "ic_mean": 0.0203, "ic_ir": 0.45, "ic_std": 0.10}
+        for i in range(40)
+    ]  # no n_observations -> no computable p-value
+    factors = testable + untestable
+    gate = ValidationGate()
+    verdicts = gate.batch_evaluate(list(factors), multiple_testing="bonferroni")
+    for v in verdicts[:10]:
+        assert v.passed is False
+        assert any("over 50 trials" in r for r in v.fail_reasons)
 
 
 def test_invalid_method_ignored():
@@ -110,3 +190,4 @@ def test_invalid_method_ignored():
     gate = ValidationGate()
     verdicts = gate.batch_evaluate(list(factors), multiple_testing="holm")
     assert "ic_significance_corrected" not in verdicts[0].gates
+    assert verdicts[0].passed
