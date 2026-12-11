@@ -322,6 +322,151 @@ def flag_redundant_factors(
     return sorted(redundant, key=lambda x: -x[2])
 
 
+# ─── Incremental (Marginal) Factor Evaluation ───────────────────
+
+@dataclass(slots=True)
+class IncrementalEvaluationResult:
+    """Marginal contribution of a candidate factor given an existing factor set.
+
+    The candidate is orthogonalized against the existing factors date by date
+    (cross-sectional OLS residual); the residual IC measures the alpha that is
+    NOT already captured by the existing set.
+    """
+    candidate_name: str
+    existing_names: list[str]
+    raw_mean_rank_ic: float  # candidate IC before orthogonalization (same dates)
+    incremental_mean_rank_ic: float  # residual IC after orthogonalization
+    incremental_ratio: float  # incremental / raw (NaN when raw is ~0)
+    mean_r_squared: float  # avg share of candidate variance explained by existing set
+    n_dates_used: int = 0
+    n_dates_skipped: int = 0
+    warnings: list[str] = field(default_factory=list)
+
+
+def incremental_factor_evaluation(
+    candidate_df: pd.DataFrame,
+    existing_dfs: dict[str, pd.DataFrame],
+    return_col: str = "next_return",
+    *,
+    date_col: str = "date",
+    code_col: str = "code",
+    factor_col: str = "factor_value",
+) -> IncrementalEvaluationResult:
+    """Evaluate the incremental (marginal) value of a candidate factor.
+
+    For each date, the candidate factor is regressed cross-sectionally on the
+    existing factor set (with intercept); the residuals are correlated
+    (Spearman) with next-period returns to obtain the *incremental IC* —
+    the predictive power left after the existing factors are accounted for.
+
+    Args:
+        candidate_df: Long-panel [date, code, factor_value, next_return].
+        existing_dfs: {name: df} each with [date, code, factor_value].
+        return_col: forward-return column in candidate_df.
+
+    Returns:
+        IncrementalEvaluationResult with raw vs incremental mean Rank IC,
+        mean R² of the existing set, and per-date coverage counts.
+    """
+    if not existing_dfs:
+        raise ValueError("existing_dfs must contain at least one factor")
+
+    cand = candidate_df[[date_col, code_col, factor_col, return_col]].rename(
+        columns={factor_col: "__candidate__"}
+    )
+    merged = cand
+    for name, fdf in existing_dfs.items():
+        merged = merged.merge(
+            fdf[[date_col, code_col, factor_col]].rename(columns={factor_col: name}),
+            on=[date_col, code_col],
+            how="inner",
+        )
+    if merged.empty:
+        return IncrementalEvaluationResult(
+            candidate_name="candidate",
+            existing_names=list(existing_dfs.keys()),
+            raw_mean_rank_ic=float("nan"),
+            incremental_mean_rank_ic=float("nan"),
+            incremental_ratio=float("nan"),
+            mean_r_squared=float("nan"),
+            warnings=["No overlapping (date, code) rows between candidate and existing factors"],
+        )
+
+    existing_names = list(existing_dfs.keys())
+    factor_cols = ["__candidate__", *existing_names]
+    merged = merged.dropna(subset=factor_cols + [return_col])
+
+    raw_ics: list[float] = []
+    incr_ics: list[float] = []
+    r_squareds: list[float] = []
+    n_skipped = 0
+    min_stocks = len(existing_names) + 2
+
+    for _, group in merged.groupby(date_col, sort=True):
+        if len(group) < min_stocks:
+            n_skipped += 1
+            continue
+        y = group["__candidate__"].to_numpy(dtype=float)
+        X = np.column_stack(
+            [np.ones(len(group))] + [group[name].to_numpy(dtype=float) for name in existing_names]
+        )
+        coefficients, _, rank, _ = np.linalg.lstsq(X, y, rcond=None)
+        if rank < X.shape[1]:
+            n_skipped += 1  # existing factors collinear on this cross-section
+            continue
+        residuals = y - X @ coefficients
+        if float(np.var(residuals)) <= 1e-12:
+            n_skipped += 1  # candidate fully explained by existing set
+            continue
+
+        explained = float(np.var(X @ coefficients) / np.var(y)) if np.var(y) > 0 else 0.0
+        r_squareds.append(min(max(explained, 0.0), 1.0))
+
+        residual_ic = pd.Series(residuals, index=group.index).corr(group[return_col], method="spearman")
+        raw_ic = group["__candidate__"].corr(group[return_col], method="spearman")
+        if not np.isnan(residual_ic):
+            incr_ics.append(float(residual_ic))
+            raw_ics.append(float(raw_ic))
+        else:
+            n_skipped += 1
+
+    warnings: list[str] = []
+    if not incr_ics:
+        return IncrementalEvaluationResult(
+            candidate_name="candidate",
+            existing_names=existing_names,
+            raw_mean_rank_ic=float("nan"),
+            incremental_mean_rank_ic=float("nan"),
+            incremental_ratio=float("nan"),
+            mean_r_squared=float("nan"),
+            n_dates_used=0,
+            n_dates_skipped=n_skipped,
+            warnings=["No usable cross-sections after joins and filters"],
+        )
+
+    raw_mean = float(np.mean(raw_ics))
+    incr_mean = float(np.mean(incr_ics))
+    ratio = incr_mean / raw_mean if abs(raw_mean) > 1e-9 else float("nan")
+    if np.isnan(ratio):
+        warnings.append("Raw mean Rank IC is ~0; incremental_ratio is not meaningful")
+    if n_skipped:
+        warnings.append(
+            f"{n_skipped} cross-section(s) skipped (insufficient overlap, collinearity, or zero-variance residuals)"
+        )
+
+    return IncrementalEvaluationResult(
+        candidate_name="candidate",
+        existing_names=existing_names,
+        raw_mean_rank_ic=raw_mean,
+        incremental_mean_rank_ic=incr_mean,
+        incremental_ratio=ratio,
+        mean_r_squared=float(np.mean(r_squareds)),
+        n_dates_used=len(incr_ics),
+        n_dates_skipped=n_skipped,
+        warnings=warnings,
+    )
+
+
 # ─── Full Evaluation ────────────────────────────────────────────
 
 def evaluate_factor(
@@ -488,7 +633,8 @@ __all__ = [
     "SectorNeutralityResult", "FactorEvaluationReport",
     "compute_ic", "evaluate_ic", "compute_turnover",
     "test_sector_neutrality", "compute_factor_correlation",
-    "flag_redundant_factors", "evaluate_factor", "evaluation_summary",
+    "flag_redundant_factors", "incremental_factor_evaluation",
+    "evaluate_factor", "evaluation_summary",
     "build_factor_evaluation_report", "build_alpha101_evaluation_report",
     "compute_forward_returns",
 ]
