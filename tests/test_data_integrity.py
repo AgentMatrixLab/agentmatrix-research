@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from research_core.factor_lab.data_integrity import (
     STATUS_FAIL,
@@ -522,3 +523,89 @@ def test_pit_missing_as_of_date_is_not_counted_verified():
 
     report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
     assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+
+
+BAD_ANNOUNCEMENT_DATES = [None, pd.NaT, "", "   ", "not-a-date"]
+
+
+@pytest.mark.parametrize("bad_ann_date", BAD_ANNOUNCEMENT_DATES)
+def test_unparseable_announcement_date_is_missing_evidence(bad_ann_date):
+    # Announcement dates that cannot be parsed are missing evidence, never
+    # verifiable rows: parsed once with coerce, classified by the parsed
+    # result, reported with a locatable issue, and no exception is raised.
+    factor_df = pd.DataFrame(
+        {"code": ["A"], "as_of_date": pd.to_datetime(["2024-06-01"])}
+    )
+    announcement_df = pd.DataFrame(
+        {"code": ["A"], "announcement_date": pd.Series([bad_ann_date], dtype=object)}
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_MISSING_ANNOUNCEMENT" in codes
+    assert "PIT_VIOLATION" not in codes
+    missing_issue = next(i for i in issues if i.code == "PIT_MISSING_ANNOUNCEMENT")
+    assert str(bad_ann_date) in [
+        str(v) for v in missing_issue.details["announcement_date_values"]
+    ]
+
+    report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert report.passed is False
+
+
+def test_bad_announcement_date_not_washed_out_by_legal_row():
+    # One unparseable announcement date + one legal, non-look-ahead record:
+    # the missing evidence must survive the legal row -> insufficient
+    # evidence, not a clean pass.
+    factor_df = pd.DataFrame(
+        {
+            "code": ["BAD", "GOOD"],
+            "as_of_date": pd.to_datetime(["2024-06-01", "2024-06-01"]),
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["BAD", "GOOD"],
+            "announcement_date": pd.Series(["not-a-date", "2024-01-01"], dtype=object),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_MISSING_ANNOUNCEMENT" in codes
+    assert "PIT_VIOLATION" not in codes
+
+    report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_bad_announcement_date_with_lookahead_keeps_both_issues(reverse):
+    # One unparseable announcement date + one explicit look-ahead record:
+    # BOTH row orders must stay rejected with the missing-evidence issue and
+    # PIT_VIOLATION preserved (no downgrade to needs_human).
+    factor_df = pd.DataFrame(
+        {
+            "code": ["BAD", "LOOK"],
+            "as_of_date": pd.to_datetime(["2024-06-01", "2024-06-01"]),
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["BAD", "LOOK"],
+            "announcement_date": pd.Series(["not-a-date", "2024-07-01"], dtype=object),
+        }
+    )
+    if reverse:
+        factor_df = factor_df.iloc[::-1].reset_index(drop=True)
+        announcement_df = announcement_df.iloc[::-1].reset_index(drop=True)
+
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_MISSING_ANNOUNCEMENT" in codes
+    assert "PIT_VIOLATION" in codes
+
+    report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_FAIL

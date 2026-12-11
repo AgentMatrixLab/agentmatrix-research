@@ -376,12 +376,24 @@ def check_point_in_time(
         if factor_df.empty:
             return issues, evidence_ok
     merged = factor_df.merge(ann_referenced, on=merge_keys, how="left")
-    missing = merged[merged[announce_col].isna()]
-    if not missing.empty:
+
+    # Parse announcement dates ONCE. Classification of missing-evidence rows
+    # is based on the PARSED result (NaT), never on raw-string emptiness:
+    # None, NaT, "", whitespace-only and unparseable strings are all missing
+    # evidence, not verifiable rows.
+    announced_parsed = pd.to_datetime(merged[announce_col], errors="coerce")
+    missing_mask = announced_parsed.isna()
+
+    if missing_mask.any():
         evidence_ok = False
+        missing = merged[missing_mask]
         n_keys = missing[merge_keys].drop_duplicates().shape[0]
         detail: dict[str, Any] = {
             "codes": sorted(missing[code_col].astype(str).unique())[:20],
+            # Locatable: the offending raw announcement-date values.
+            "announcement_date_values": [
+                str(v) for v in missing[announce_col].head(20)
+            ],
         }
         if use_versions:
             detail["versions"] = sorted(missing[version_col].astype(str).unique())[:20]
@@ -392,19 +404,19 @@ def check_point_in_time(
                 message=(
                     f"{n_keys} 组"
                     + ("（股票, 公告版本）" if use_versions else "只股票")
-                    + "缺少公告日期，无法核对时点（证据不足）"
+                    + "缺少或无法解析公告日期，无法核对时点（证据不足）"
                 ),
                 details=detail,
             )
         )
 
-    known = merged.dropna(subset=[announce_col])
-    if known.empty:
+    verifiable = merged[~missing_mask]
+    if verifiable.empty:
         return issues, False
 
-    as_of = known["_pit_as_of_parsed"]
-    announced = pd.to_datetime(known[announce_col])
-    violated = known[announced > as_of]
+    as_of = verifiable["_pit_as_of_parsed"]
+    announced = announced_parsed[~missing_mask]
+    violated = verifiable[announced > as_of]
     if not violated.empty:
         issues.append(
             IntegrityIssue(

@@ -331,3 +331,113 @@ def test_invalid_rows_with_violation_stay_rejected(
     codes = {issue["code"] for issue in result["integrity"]["issues"]}
     assert "PIT_INVALID_INPUT_ROWS" in codes
     assert "PIT_VIOLATION" in codes
+
+
+@pytest.mark.parametrize(
+    "bad_ann_date", [None, pd.NaT, "", "   ", "not-a-date"]
+)
+def test_unparseable_announcement_date_routes_to_needs_human(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict, bad_ann_date
+) -> None:
+    """Announcement dates that cannot be parsed are missing evidence: the
+    official entry must route to needs_human with a locatable issue, never
+    raise and never treat the row as verified."""
+    config_path = _config_in_tmp(tmp_path, test_config)
+    first_code = synthetic_panel["code"].iloc[0]
+    pit_factor_df = pd.DataFrame(
+        {"as_of_date": [pd.Timestamp("2014-01-10")], "code": [first_code]}
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": [first_code],
+            "announcement_date": pd.Series([bad_ann_date], dtype=object),
+        }
+    )
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_factor_df=pit_factor_df,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] == "needs_human"
+    assert result["integrity"]["status"] == "insufficient_evidence"
+    codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_MISSING_ANNOUNCEMENT" in codes
+    missing = next(
+        issue for issue in result["integrity"]["issues"]
+        if issue["code"] == "PIT_MISSING_ANNOUNCEMENT"
+    )
+    assert str(bad_ann_date) in [
+        str(v) for v in missing["details"]["announcement_date_values"]
+    ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_bad_announcement_date_with_lookahead_stays_rejected_both_orders(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict, reverse: bool
+) -> None:
+    """One unparseable announcement date + one explicit look-ahead record:
+    BOTH row orders stay rejected with the missing-evidence issue and
+    PIT_VIOLATION preserved."""
+    config_path = _config_in_tmp(tmp_path, test_config)
+    first_code = synthetic_panel["code"].iloc[0]
+    pit_factor_df = pd.DataFrame(
+        {
+            "as_of_date": [pd.Timestamp("2014-01-10"), pd.Timestamp("2014-01-10")],
+            "code": ["BADCODE", first_code],
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["BADCODE", first_code],
+            # first_code announced AFTER its as_of date -> look-ahead.
+            "announcement_date": pd.Series(
+                ["not-a-date", "2014-06-01"], dtype=object
+            ),
+        }
+    )
+    if reverse:
+        pit_factor_df = pit_factor_df.iloc[::-1].reset_index(drop=True)
+        announcement_df = announcement_df.iloc[::-1].reset_index(drop=True)
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_factor_df=pit_factor_df,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] == "rejected"
+    assert "gate0_data_integrity" in result["failed_gates"]
+    codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_MISSING_ANNOUNCEMENT" in codes
+    assert "PIT_VIOLATION" in codes
+
+
+def test_announcement_on_or_before_as_of_lets_statistics_run(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    """Announcements on or before the as-of dates: Gate 0 passes and the run
+    continues into statistical evaluation (not gate0-blocked, not
+    needs_human). The overall verdict is NOT asserted — later gates decide."""
+    config_path = _config_in_tmp(tmp_path, test_config)
+    announcement_df = pd.DataFrame(
+        {
+            "code": synthetic_panel["code"].unique(),
+            "announcement_date": pd.Timestamp("2013-12-31"),
+        }
+    )
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] != "needs_human"
+    assert "gate0_data_integrity" not in result.get("failed_gates", [])
