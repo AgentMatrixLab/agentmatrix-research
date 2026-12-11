@@ -141,3 +141,82 @@ def test_collinear_existing_factors_skip_affected_dates() -> None:
     )
     assert result.n_dates_used == 0
     assert result.n_dates_skipped == 30
+
+
+def test_duplicate_date_code_keys_raise_with_source() -> None:
+    candidate_df, existing_df, _, _ = _synthetic_data()
+
+    # Duplicated (date, code) in the candidate table -> ValueError naming it.
+    dup_candidate = pd.concat([candidate_df.head(3), candidate_df.head(3)], ignore_index=True)
+    with pytest.raises(ValueError, match="candidate table has duplicated"):
+        incremental_factor_evaluation(dup_candidate, {"existing": existing_df})
+
+    # Duplicated (date, code) in an existing-factor table -> ValueError
+    # naming that factor; no silent deduplication.
+    dup_existing = pd.concat([existing_df.head(3), existing_df.head(3)], ignore_index=True)
+    with pytest.raises(ValueError, match=r"existing factor 'existing' table has duplicated"):
+        incremental_factor_evaluation(candidate_df, {"existing": dup_existing})
+
+
+def test_coverage_accounting_30_dates_minus_one_reports_29_of_1() -> None:
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    # Drop the last date from the existing factor: that candidate date has
+    # no intersection after the join and must be counted as skipped.
+    existing_missing = existing_df[existing_df["date"] != existing_df["date"].max()]
+
+    result = incremental_factor_evaluation(candidate_df, {"existing": existing_missing})
+
+    assert result.n_candidate_dates == 30
+    assert result.n_dates_used == 29
+    assert result.n_dates_skipped == 1
+    assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates
+    assert result.skip_reasons.get("no_overlap") == 1
+
+
+def test_all_nan_returns_date_is_distinguished_from_no_overlap() -> None:
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    # One date's returns are all NaN: distinct skip reason from no-overlap.
+    bad_date = candidate_df["date"].iloc[5]
+    candidate_df = candidate_df.copy()
+    candidate_df.loc[candidate_df["date"] == bad_date, "next_return"] = np.nan
+
+    result = incremental_factor_evaluation(candidate_df, {"existing": existing_df})
+
+    assert result.n_candidate_dates == 30
+    assert result.n_dates_used == 29
+    assert result.n_dates_skipped == 1
+    assert result.skip_reasons.get("empty_returns") == 1
+    assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates
+
+
+def test_scale_invariance_of_incremental_ic() -> None:
+    """Candidate × 1e-8 must not change usable dates or the incremental
+    Rank IC: the fully-explained threshold is relative to the candidate's
+    own scale, and Spearman IC is rank-based."""
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    scaled = candidate_df.copy()
+    scaled["factor_value"] = scaled["factor_value"] * 1e-8
+
+    base = incremental_factor_evaluation(candidate_df, {"existing": existing_df})
+    tiny = incremental_factor_evaluation(scaled, {"existing": existing_df})
+
+    assert tiny.n_dates_used == base.n_dates_used == 30
+    assert tiny.n_dates_skipped == base.n_dates_skipped
+    assert abs(tiny.incremental_mean_rank_ic - base.incremental_mean_rank_ic) < 1e-8
+    assert abs(tiny.raw_mean_rank_ic - base.raw_mean_rank_ic) < 1e-8
+    assert abs(tiny.mean_r_squared - base.mean_r_squared) < 1e-8
+
+
+def test_constant_candidate_cross_section_is_skipped_separately() -> None:
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    # One date's candidate values are all identical (constant cross-section).
+    flat_date = candidate_df["date"].iloc[3]
+    candidate_df = candidate_df.copy()
+    candidate_df.loc[candidate_df["date"] == flat_date, "factor_value"] = 7.0
+
+    result = incremental_factor_evaluation(candidate_df, {"existing": existing_df})
+
+    assert result.n_candidate_dates == 30
+    assert result.n_dates_used == 29
+    assert result.skip_reasons.get("constant_candidate") == 1
+    assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates
