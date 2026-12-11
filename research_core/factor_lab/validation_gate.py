@@ -24,6 +24,37 @@ from typing import Any, Optional
 
 import numpy as np
 
+from research_core.factor_lab.inference import multiple_testing_correction
+
+
+def _ic_two_sided_pvalue(
+    ic_mean: float, ic_std: float, n_obs: int
+) -> Optional[float]:
+    """Two-sided normal-approximation p-value for the IC mean.
+
+    H0: true IC == 0. Uses t = ic_mean / (ic_std / sqrt(n_obs)).
+    Returns None when the inputs cannot support a test (missing, negative
+    or non-finite evidence).
+    """
+    if n_obs is None or n_obs < 3 or ic_std is None or ic_std <= 0:
+        return None
+    if not (
+        np.isfinite(ic_mean)
+        and np.isfinite(ic_std)
+        and np.isfinite(n_obs)
+    ):
+        return None
+    t_stat = ic_mean / (ic_std / np.sqrt(n_obs))
+    p = 2.0 * (1.0 - _norm_cdf(abs(t_stat)))
+    return float(min(max(p, 0.0), 1.0))
+
+
+def _norm_cdf(x: float) -> float:
+    """Standard normal CDF via erf (no scipy dependency)."""
+    from math import erf, sqrt
+
+    return 0.5 * (1.0 + erf(x / sqrt(2.0)))
+
 
 @dataclass
 class GateVerdict:
@@ -81,6 +112,10 @@ class ValidationGate:
 
     # Weights: how many gates must pass (0-1)
     MIN_GATE_PASS_RATIO = 0.50    # Must pass ≥ 50% of applicable gates
+
+    # Below this many observations the normal-approximation IC p-value is
+    # considered unreliable evidence under multiple-testing correction.
+    MIN_RELIABLE_OBSERVATIONS = 30
 
     def __init__(
         self,
@@ -245,23 +280,246 @@ class ValidationGate:
     def batch_evaluate(
         self,
         factors: list[dict[str, Any]],
+        *,
+        multiple_testing: Optional[str] = None,
+        n_trials: Optional[int] = None,
+        alpha: float = 0.05,
     ) -> list[GateVerdict]:
-        """Evaluate multiple factors at once."""
-        results = []
-        for f in factors:
-            verdict = self.evaluate(
-                factor_name=f.get("name", "unknown"),
-                ic_mean=f.get("ic_mean", 0),
-                ic_ir=f.get("ic_ir", 0),
-                oos_retention=f.get("oos_retention", 0),
-                decay_pct=f.get("decay_pct", 0),
-                ic_std=f.get("ic_std", 0),
-                cost_resilience=f.get("cost_resilience"),
-                sector_neutrality=f.get("sector_neutrality"),
-                segment_consistency=f.get("segment_consistency"),
+        """Evaluate multiple factors at once.
+
+        Args:
+            factors: list of per-factor metric dicts (see evaluate()).
+                Each dict may carry a ``trial_id``; otherwise a unique trial
+                ID is derived from the factor's position in the batch.
+            multiple_testing: None (off, backward compatible), "fdr_bh" or
+                "bonferroni". When set, an additional
+                ``ic_significance_corrected`` gate is applied and the final
+                conclusion is conservative: a factor may only be marked
+                passed when its IC significance survives the correction.
+                Correction failure, missing evidence (no computable IC
+                p-value) and small-sample unreliability (fewer than
+                ``MIN_RELIABLE_OBSERVATIONS`` observations) all force
+                ``passed=False`` — none of them can be reported as a
+                significant pass.
+            n_trials: effective number of simultaneous tests. Defaults to
+                the size of the whole submission batch (``len(factors)``),
+                regardless of how many factors have computable p-values.
+                Pass a larger number to account for variants tried and
+                silently discarded before this batch.
+            alpha: family-wise / FDR significance level.
+        """
+        results: list[GateVerdict] = []
+        # When correction is enabled, per-record IC evidence is validated
+        # BEFORE base scoring: a record with explicitly invalid evidence
+        # (e.g. ic_mean=null) gets a failed verdict with the reason and is
+        # never scored with a fabricated 0. It also stays in the trial
+        # denominator — the correction still covers the whole batch.
+        if multiple_testing is not None:
+            if multiple_testing not in ("fdr_bh", "bonferroni"):
+                raise ValueError(
+                    f"unknown multiple_testing method {multiple_testing!r}: "
+                    "expected None (off), 'fdr_bh' or 'bonferroni'"
+                )
+            for f in factors:
+                problem = self._ic_evidence_problem(f)
+                if problem is not None:
+                    verdict = GateVerdict(
+                        factor_name=f.get("name", "unknown"),
+                        ic_mean=f.get("ic_mean"),
+                    )
+                    verdict.passed = False
+                    verdict.fail_reasons.append(
+                        f"IC significance not corrected: {problem}"
+                    )
+                    results.append(verdict)
+                else:
+                    results.append(self._evaluate_factor_dict(f))
+            self._apply_multiple_testing(
+                factors, results, method=multiple_testing,
+                n_trials=n_trials, alpha=alpha,
             )
-            results.append(verdict)
+            return results
+
+        for f in factors:
+            results.append(self._evaluate_factor_dict(f))
         return results
+
+    def _evaluate_factor_dict(self, f: dict[str, Any]) -> GateVerdict:
+        """Evaluate one factor metric dict through the standard gates."""
+        return self.evaluate(
+            factor_name=f.get("name", "unknown"),
+            ic_mean=f.get("ic_mean", 0),
+            ic_ir=f.get("ic_ir", 0),
+            oos_retention=f.get("oos_retention", 0),
+            decay_pct=f.get("decay_pct", 0),
+            ic_std=f.get("ic_std", 0),
+            cost_resilience=f.get("cost_resilience"),
+            sector_neutrality=f.get("sector_neutrality"),
+            segment_consistency=f.get("segment_consistency"),
+        )
+
+    @staticmethod
+    def _ic_evidence_problem(f: dict[str, Any]) -> Optional[str]:
+        """Return a reason string when the record cannot support an IC
+        p-value; ``None`` when the evidence is well-formed.
+
+        Required before any p-value is computed: ``ic_mean`` finite,
+        ``ic_std`` finite and strictly positive, and ``n_observations`` a
+        finite positive integer.
+        """
+        n_obs = f.get("n_observations")
+        ic_mean = f.get("ic_mean")
+        ic_std = f.get("ic_std")
+
+        def _is_real_number(value: Any) -> bool:
+            return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
+
+        if not _is_real_number(n_obs) or not np.isfinite(n_obs) or n_obs <= 0 or float(n_obs) != int(n_obs):
+            return (
+                "invalid IC p-value evidence: n_observations must be a finite "
+                f"positive integer, got {n_obs!r}"
+            )
+        if not _is_real_number(ic_mean) or not np.isfinite(ic_mean):
+            return (
+                "invalid IC p-value evidence: ic_mean must be finite, got "
+                f"{ic_mean!r}"
+            )
+        if not _is_real_number(ic_std) or not np.isfinite(ic_std) or ic_std <= 0:
+            return (
+                "invalid IC p-value evidence: ic_std must be finite and "
+                f"positive, got {ic_std!r}"
+            )
+        return None
+
+    def _apply_multiple_testing(
+        self,
+        factors: list[dict[str, Any]],
+        verdicts: list[GateVerdict],
+        *,
+        method: str,
+        n_trials: Optional[int],
+        alpha: float,
+    ) -> None:
+        """Attach an IC-significance-corrected gate to every verdict.
+
+        The correction input is indexed by INTERNAL position-derived keys
+        only; caller-supplied ``trial_id`` values are never used as
+        correction keys, so a trial_id can never collide with (or
+        overwrite) another trial's correction entry.
+
+        The default correction covers the ENTIRE submission batch
+        (``len(factors)``), not just the trials with computable p-values.
+
+        Conservative final conclusions: with correction enabled, a verdict
+        may only pass when its corrected gate is significant. Correction
+        failure, missing evidence (no computable IC p-value) and
+        small-sample unreliability all force ``passed=False``.
+        """
+        # Internal correction keys live in a namespace disjoint from any
+        # user-facing trial_id; mapping back to verdicts is by position.
+        internal_keys = [f"__gate0_trial_{i}" for i in range(len(factors))]
+        raw_p_by_pos: list[Optional[float]] = []
+        insufficient: list[Optional[str]] = []  # per-trial evidence reason
+
+        for f, _verdict in zip(factors, verdicts):
+            problem = self._ic_evidence_problem(f)
+            if problem is not None:
+                insufficient.append(problem)
+                raw_p_by_pos.append(None)
+                continue
+            n_obs = int(f["n_observations"])
+            ic_std = float(f["ic_std"])
+            if n_obs < self.MIN_RELIABLE_OBSERVATIONS:
+                insufficient.append(
+                    f"small sample (n={n_obs} < "
+                    f"{self.MIN_RELIABLE_OBSERVATIONS}) — normal-approximation "
+                    "p-value unreliable"
+                )
+                raw_p_by_pos.append(None)
+                continue
+            p = _ic_two_sided_pvalue(
+                float(f["ic_mean"]), ic_std, n_obs
+            )
+            if p is None:
+                insufficient.append("missing IC p-value evidence")
+                raw_p_by_pos.append(None)
+                continue
+            insufficient.append(None)
+            raw_p_by_pos.append(p)
+
+        # The correction covers the whole submission batch by default, so
+        # factors without computable p-values still tighten the bar for the
+        # ones that are tested. Padding keys live in the same internal
+        # namespace and cannot collide with user data.
+        effective_trials = max(len(factors), n_trials or 0)
+        correction_input = {
+            key: p for key, p in zip(internal_keys, raw_p_by_pos) if p is not None
+        }
+        pad_count = effective_trials - len(correction_input)
+        if pad_count > 0:
+            # Pad with the most conservative p-values so the correction
+            # accounts for unrecorded trials (variants tried and dropped).
+            pad = {f"__gate0_pad_{j}": 1.0 for j in range(pad_count)}
+            correction_input = {**correction_input, **pad}
+
+        corrected = multiple_testing_correction(
+            correction_input, method=method, alpha=alpha
+        )
+
+        for i, verdict in enumerate(verdicts):
+            reason = insufficient[i]
+            if reason is not None:
+                verdict.gates["ic_significance_corrected"] = False
+                already_reported = (
+                    f"IC significance not corrected: {reason}" in verdict.fail_reasons
+                )
+                if not already_reported:
+                    verdict.fail_reasons.append(
+                        f"IC significance not corrected: {reason}"
+                    )
+                verdict.passed = False
+                continue
+
+            internal_key = internal_keys[i]
+            adj_p = corrected["adjusted_pvalues"][internal_key]
+            sig = corrected["significant"][internal_key]
+            verdict.gates["ic_significance_corrected"] = bool(sig)
+            if sig:
+                verdict.pass_reasons.append(
+                    f"IC significance survives {method} correction "
+                    f"(adjusted p={adj_p:.4f}, m={effective_trials})"
+                )
+                # Recompute the pass ratio with the corrected gate included.
+                passed_gates = sum(1 for v in verdict.gates.values() if v)
+                applicable = len(verdict.gates)
+                if applicable > 0:
+                    verdict.passed = (
+                        passed_gates / applicable >= self.MIN_GATE_PASS_RATIO
+                    )
+            else:
+                verdict.fail_reasons.append(
+                    f"IC p={raw_p_by_pos[i]:.4f} no longer significant after "
+                    f"{method} correction over {effective_trials} trials "
+                    f"(adjusted p={adj_p:.4f})"
+                )
+                verdict.passed = False
+
+    @staticmethod
+    def _format_metric(value: Any, spec: str) -> str:
+        """Format one numeric metric for the summary table.
+
+        ``None``, non-numeric values and non-finite numbers are invalid or
+        uncomputed evidence: they render as ``N/A`` — never as a fabricated
+        zero. Legal numeric values keep the caller's format spec (existing
+        precision).
+        """
+        if isinstance(value, bool) or value is None:
+            return "N/A"
+        if not isinstance(value, (int, float, np.integer, np.floating)):
+            return "N/A"
+        if not np.isfinite(value):
+            return "N/A"
+        return format(value, spec)
 
     def summary_markdown(self, verdicts: list[GateVerdict]) -> str:
         """Render batch results as markdown table."""
@@ -277,11 +535,13 @@ class ValidationGate:
             f"|--------|---------|-------|-----|-------|---------|",
         ]
         for v in verdicts:
+            ic_mean_str = self._format_metric(v.ic_mean, ".4f")
+            ic_ir_str = self._format_metric(v.ic_ir, ".2f")
             oos_str = f"{v.oos_retention:.0%}" if v.oos_retention else "N/A"
             decay_str = f"{v.decay_pct:.1%}" if v.decay_pct else "N/A"
             icon = "✅" if v.passed else "❌"
             lines.append(
-                f"| {v.factor_name} | {v.ic_mean:.4f} | {v.ic_ir:.2f} | {oos_str} | {decay_str} | {icon} |"
+                f"| {v.factor_name} | {ic_mean_str} | {ic_ir_str} | {oos_str} | {decay_str} | {icon} |"
             )
         lines.append("")
 
