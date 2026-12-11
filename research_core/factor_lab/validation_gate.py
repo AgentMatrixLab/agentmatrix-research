@@ -308,35 +308,55 @@ class ValidationGate:
                 silently discarded before this batch.
             alpha: family-wise / FDR significance level.
         """
-        results = []
-        for f in factors:
-            verdict = self.evaluate(
-                factor_name=f.get("name", "unknown"),
-                ic_mean=f.get("ic_mean", 0),
-                ic_ir=f.get("ic_ir", 0),
-                oos_retention=f.get("oos_retention", 0),
-                decay_pct=f.get("decay_pct", 0),
-                ic_std=f.get("ic_std", 0),
-                cost_resilience=f.get("cost_resilience"),
-                sector_neutrality=f.get("sector_neutrality"),
-                segment_consistency=f.get("segment_consistency"),
-            )
-            results.append(verdict)
-
-        if multiple_testing is None:
-            pass  # Correction disabled — backward compatible default.
-        elif multiple_testing in ("fdr_bh", "bonferroni"):
+        results: list[GateVerdict] = []
+        # When correction is enabled, per-record IC evidence is validated
+        # BEFORE base scoring: a record with explicitly invalid evidence
+        # (e.g. ic_mean=null) gets a failed verdict with the reason and is
+        # never scored with a fabricated 0. It also stays in the trial
+        # denominator — the correction still covers the whole batch.
+        if multiple_testing is not None:
+            if multiple_testing not in ("fdr_bh", "bonferroni"):
+                raise ValueError(
+                    f"unknown multiple_testing method {multiple_testing!r}: "
+                    "expected None (off), 'fdr_bh' or 'bonferroni'"
+                )
+            for f in factors:
+                problem = self._ic_evidence_problem(f)
+                if problem is not None:
+                    verdict = GateVerdict(
+                        factor_name=f.get("name", "unknown"),
+                        ic_mean=f.get("ic_mean"),
+                    )
+                    verdict.passed = False
+                    verdict.fail_reasons.append(
+                        f"IC significance not corrected: {problem}"
+                    )
+                    results.append(verdict)
+                else:
+                    results.append(self._evaluate_factor_dict(f))
             self._apply_multiple_testing(
                 factors, results, method=multiple_testing,
                 n_trials=n_trials, alpha=alpha,
             )
-        else:
-            raise ValueError(
-                f"unknown multiple_testing method {multiple_testing!r}: "
-                "expected None (off), 'fdr_bh' or 'bonferroni'"
-            )
+            return results
 
+        for f in factors:
+            results.append(self._evaluate_factor_dict(f))
         return results
+
+    def _evaluate_factor_dict(self, f: dict[str, Any]) -> GateVerdict:
+        """Evaluate one factor metric dict through the standard gates."""
+        return self.evaluate(
+            factor_name=f.get("name", "unknown"),
+            ic_mean=f.get("ic_mean", 0),
+            ic_ir=f.get("ic_ir", 0),
+            oos_retention=f.get("oos_retention", 0),
+            decay_pct=f.get("decay_pct", 0),
+            ic_std=f.get("ic_std", 0),
+            cost_resilience=f.get("cost_resilience"),
+            sector_neutrality=f.get("sector_neutrality"),
+            segment_consistency=f.get("segment_consistency"),
+        )
 
     @staticmethod
     def _ic_evidence_problem(f: dict[str, Any]) -> Optional[str]:
@@ -450,9 +470,13 @@ class ValidationGate:
             reason = insufficient[i]
             if reason is not None:
                 verdict.gates["ic_significance_corrected"] = False
-                verdict.fail_reasons.append(
-                    f"IC significance not corrected: {reason}"
+                already_reported = (
+                    f"IC significance not corrected: {reason}" in verdict.fail_reasons
                 )
+                if not already_reported:
+                    verdict.fail_reasons.append(
+                        f"IC significance not corrected: {reason}"
+                    )
                 verdict.passed = False
                 continue
 

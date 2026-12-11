@@ -319,3 +319,35 @@ def test_pvalue_helper_rejects_non_finite_inputs():
     assert _ic_two_sided_pvalue(0.05, float("nan"), 60) is None
     assert _ic_two_sided_pvalue(0.05, float("inf"), 60) is None
     assert _ic_two_sided_pvalue(0.05, 0.1, float("nan")) is None
+
+
+@pytest.mark.parametrize("method", ["bonferroni", "fdr_bh"])
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_null_ic_mean_fails_before_scoring_keeps_denominator(method, bad_first):
+    """With correction enabled, a record with explicit ic_mean=null gets a
+    failed verdict with the reason BEFORE base scoring (never scored with a
+    fabricated 0), verdicts come back in input order, the legal record's
+    conclusion is unchanged, and the trial denominator still covers both
+    records (m=2)."""
+    bad = _factor("bad", ic_mean=None)
+    good = _factor("good", ic_mean=0.05)
+    factors = [dict(bad), dict(good)] if bad_first else [dict(good), dict(bad)]
+
+    verdicts = ValidationGate().batch_evaluate(factors, multiple_testing=method)
+
+    expected_order = ["bad", "good"] if bad_first else ["good", "bad"]
+    assert [v.factor_name for v in verdicts] == expected_order
+
+    by_name = {v.factor_name: v for v in verdicts}
+    # Bad record: failed verdict with the reason; ic_mean is NOT faked as 0.
+    assert by_name["bad"].passed is False
+    assert by_name["bad"].ic_mean is None
+    assert any(
+        "ic_mean must be finite" in r for r in by_name["bad"].fail_reasons
+    )
+    assert by_name["bad"].gates["ic_significance_corrected"] is False
+    # Legal record: conclusion unchanged and significant after correction.
+    assert by_name["good"].passed is True
+    assert by_name["good"].gates["ic_significance_corrected"] is True
+    # Denominator still covers the whole batch (m=2), bad record included.
+    assert any("m=2" in r for r in by_name["good"].pass_reasons)
