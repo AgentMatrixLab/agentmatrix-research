@@ -220,3 +220,61 @@ def test_constant_candidate_cross_section_is_skipped_separately() -> None:
     assert result.n_dates_used == 29
     assert result.skip_reasons.get("constant_candidate") == 1
     assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates
+
+
+@pytest.mark.parametrize("injection", ["candidate", "existing", "return"])
+@pytest.mark.parametrize("inf_value", [np.inf, -np.inf])
+def test_infinite_values_match_row_dropped_control(injection, inf_value) -> None:
+    """Injecting ±inf into one cell must give exactly the same result as a
+    control where that row is explicitly dropped — for candidate values,
+    existing factor values and returns alike."""
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    target = candidate_df.index[
+        (candidate_df["date"] == candidate_df["date"].iloc[0])
+        & (candidate_df["code"] == candidate_df["code"].iloc[0])
+    ]
+
+    cand_injected = candidate_df.copy()
+    exist_injected = existing_df.copy()
+    if injection == "candidate":
+        cand_injected.loc[target, "factor_value"] = inf_value
+    elif injection == "existing":
+        exist_injected.loc[target, "factor_value"] = inf_value
+    else:
+        cand_injected.loc[target, "next_return"] = inf_value
+
+    result = incremental_factor_evaluation(cand_injected, {"existing": exist_injected})
+    control = incremental_factor_evaluation(
+        candidate_df.drop(index=target), {"existing": existing_df.drop(index=target)}
+    )
+
+    assert result.n_dates_used == control.n_dates_used
+    assert result.n_dates_skipped == control.n_dates_skipped
+    assert result.incremental_mean_rank_ic == pytest.approx(
+        control.incremental_mean_rank_ic, abs=1e-12
+    )
+    assert result.raw_mean_rank_ic == pytest.approx(control.raw_mean_rank_ic, abs=1e-12)
+
+
+def test_insufficient_stocks_after_mask_skips_only_that_date() -> None:
+    """When the finite mask leaves too few stocks on one date, only that
+    date is skipped (insufficient_stocks); other dates still return results
+    and used + skipped == n_candidate_dates."""
+    candidate_df, existing_df, _, _ = _synthetic_data()
+    day = candidate_df["date"].unique()[5]
+    day_mask = candidate_df["date"] == day
+    # Keep only 2 rows on that date (min_stocks = 1 existing + 2 = 3).
+    drop_idx = candidate_df.index[day_mask][2:]
+    candidate_df = candidate_df.drop(index=drop_idx)
+    existing_df = existing_df.drop(index=drop_idx)
+    # The remaining 2 rows: one carries +inf so the mask leaves 1 stock.
+    keep_last = candidate_df.index[candidate_df["date"] == day][-1]
+    candidate_df.loc[keep_last, "factor_value"] = np.inf
+
+    result = incremental_factor_evaluation(candidate_df, {"existing": existing_df})
+
+    assert result.n_candidate_dates == 30
+    assert result.n_dates_used == 29
+    assert result.n_dates_skipped == 1
+    assert result.n_dates_used + result.n_dates_skipped == result.n_candidate_dates
+    assert result.skip_reasons == {"insufficient_stocks": 1}

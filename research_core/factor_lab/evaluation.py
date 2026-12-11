@@ -383,6 +383,12 @@ def incremental_factor_evaluation(
     must have unique (date, code) rows — duplicates raise ``ValueError``
     naming the offending table (no silent deduplication).
 
+    Finite-value mask: before the per-date minimum-stock check, OLS and
+    Spearman ranking, candidate values, all existing factor values and
+    returns must be finite — rows with ``±inf`` (or NaN) in any of these
+    columns are dropped, so results match a control with those rows
+    explicitly removed.
+
     Coverage accounting: the baseline is the candidate's own dates BEFORE
     any join; ``n_dates_used + n_dates_skipped == n_candidate_dates`` always
     holds, and ``skip_reasons`` distinguishes whole-day no-intersection,
@@ -459,7 +465,18 @@ def incremental_factor_evaluation(
         if group[return_col].notna().sum() == 0:
             _skip("empty_returns")  # every return on this date is NaN
             continue
+        if np.isfinite(group[return_col].to_numpy(dtype=float)).sum() == 0:
+            _skip("empty_returns")  # every return on this date is non-finite
+            continue
         valid = group.dropna(subset=factor_cols + [return_col])
+        # Finite-value mask BEFORE the min-stock check, OLS and Spearman
+        # ranking: candidate values, all existing factor values and returns
+        # must be finite; ±inf rows are dropped exactly like explicit NaN
+        # rows, so results match a control with those rows removed.
+        finite_mask = np.isfinite(
+            valid[factor_cols + [return_col]].to_numpy(dtype=float)
+        ).all(axis=1)
+        valid = valid[finite_mask]
         if len(valid) < min_stocks:
             _skip("insufficient_stocks")
             continue
