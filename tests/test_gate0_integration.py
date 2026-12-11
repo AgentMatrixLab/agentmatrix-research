@@ -261,3 +261,73 @@ def test_unreferenced_duplicate_announcements_keep_rejection(
     issue_codes = {issue["code"] for issue in result["integrity"]["issues"]}
     assert "PIT_VIOLATION" in issue_codes
     assert "PIT_AMBIGUOUS_ANNOUNCEMENT" not in issue_codes
+
+
+def test_invalid_rows_only_route_to_needs_human(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    """Factor evidence rows with empty keys or missing/unparseable as-of
+    dates cannot be verified: the official entry must route to needs_human
+    (insufficient evidence), never proceed as a clean pass."""
+    config_path = _config_in_tmp(tmp_path, test_config)
+    bad_factor_df = pd.DataFrame(
+        {
+            "as_of_date": ["2024-01-01", None, "not-a-date"],
+            "code": ["", synthetic_panel["code"].iloc[0], "000002.SZ"],
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": [synthetic_panel["code"].iloc[0], "000002.SZ"],
+            "announcement_date": pd.to_datetime(["2013-12-31", "2013-12-31"]),
+        }
+    )
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_factor_df=bad_factor_df,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] == "needs_human"
+    assert result["integrity"]["status"] == "insufficient_evidence"
+    codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_INVALID_INPUT_ROWS" in codes
+
+
+def test_invalid_rows_with_violation_stay_rejected(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    """Bad rows coexisting with an explicit look-ahead row: the official
+    entry stays rejected and preserves BOTH issue types."""
+    config_path = _config_in_tmp(tmp_path, test_config)
+    first_code = synthetic_panel["code"].iloc[0]
+    bad_factor_df = pd.DataFrame(
+        {
+            "as_of_date": ["2024-01-01", pd.Timestamp("2014-01-10"), None],
+            "code": ["", first_code, "000002.SZ"],
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": [first_code, "000002.SZ"],
+            # first_code announced AFTER its as_of date -> look-ahead.
+            "announcement_date": pd.to_datetime(["2014-06-01", "2013-12-31"]),
+        }
+    )
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_factor_df=bad_factor_df,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] == "rejected"
+    assert "gate0_data_integrity" in result["failed_gates"]
+    codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_INVALID_INPUT_ROWS" in codes
+    assert "PIT_VIOLATION" in codes

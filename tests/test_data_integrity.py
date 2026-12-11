@@ -427,3 +427,98 @@ def test_pit_ambiguous_referenced_key_does_not_block_other_keys():
     report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
     assert report.status == STATUS_FAIL
     assert not report.passed
+
+
+def test_pit_invalid_rows_only_are_insufficient_evidence():
+    # Rows with empty code, empty version or missing/unparseable as_of dates
+    # cannot be verified. When ONLY such rows exist, the result is
+    # insufficient evidence — never a clean pass, and no crash.
+    factor_df = pd.DataFrame(
+        {
+            "as_of_date": ["2024-01-01", "2024-01-02", "not-a-date", None],
+            "code": ["", "000001.SZ", "000001.SZ", "000002.SZ"],
+            "announcement_version": ["v1", None, "v1", "v1"],
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["000001.SZ", "000002.SZ"],
+            "announcement_version": ["v1", "v1"],
+            "announcement_date": pd.to_datetime(["2023-12-01", "2023-12-01"]),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_INVALID_INPUT_ROWS" in codes
+    assert "PIT_VIOLATION" not in codes
+
+    report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert report.passed is False
+
+
+def test_pit_invalid_rows_do_not_mask_violation():
+    # Bad rows (empty key / bad date) coexisting with an explicit look-ahead
+    # row: the submission stays rejected and BOTH issue types are preserved.
+    factor_df = pd.DataFrame(
+        {
+            "as_of_date": ["2024-01-01", "2024-06-01", None],
+            "code": ["", "000001.SZ", "000002.SZ"],
+            "announcement_version": ["v1", "v1", "v1"],
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["000001.SZ", "000002.SZ"],
+            "announcement_version": ["v1", "v1"],
+            # 000001 announced AFTER its as_of date -> look-ahead.
+            "announcement_date": pd.to_datetime(["2024-07-01", "2023-12-01"]),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_INVALID_INPUT_ROWS" in codes
+    assert "PIT_VIOLATION" in codes
+
+    report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_FAIL
+
+
+def test_pit_empty_code_keys_do_not_match_each_other():
+    # A factor row with a NaN code must NOT match an announcement row with a
+    # NaN code (pandas merges would match NaN-to-NaN): the row is unverifiable.
+    factor_df = pd.DataFrame(
+        {"as_of_date": pd.to_datetime(["2024-06-01"]), "code": [None]}
+    )
+    announcement_df = pd.DataFrame(
+        {"as_of_date": [None], "code": [None], "announcement_date": pd.to_datetime(["2024-07-01"])}
+    )
+    announcement_df = announcement_df[["code", "announcement_date"]]
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_INVALID_INPUT_ROWS" in codes
+    assert "PIT_VIOLATION" not in codes
+
+    report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+
+
+def test_pit_missing_as_of_date_is_not_counted_verified():
+    # A row with a valid code but a missing as_of date cannot count as
+    # verified even when an announcement exists for that code.
+    factor_df = pd.DataFrame(
+        {"as_of_date": [None], "code": ["000001.SZ"]}
+    )
+    announcement_df = pd.DataFrame(
+        {"code": ["000001.SZ"], "announcement_date": pd.to_datetime(["2023-12-01"])}
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_INVALID_INPUT_ROWS" in codes
+
+    report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE

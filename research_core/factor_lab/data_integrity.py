@@ -207,9 +207,22 @@ def check_point_in_time(
                      code-only matching.
 
     Returns ``(issues, evidence_sufficient)``. ``evidence_sufficient`` is
-    False when the announcement evidence is missing entirely or no factor
-    row could be matched to an announcement — the caller should then
-    classify the result as insufficient evidence rather than a clean pass.
+    False when the announcement evidence is missing entirely, no factor
+    row could be matched to an announcement, or any factor row has an
+    empty key or a missing/unparseable as-of date — the caller should
+    then classify the result as insufficient evidence rather than a
+    clean pass.
+
+    Before merging or comparing dates, every factor row is validated:
+
+    - ``code`` must be non-empty (empty keys must not match each other;
+      pandas merges would otherwise match NaN-to-NaN).
+    - when version matching is enabled, the version key must be non-empty.
+    - ``as_of_date`` must be present and parseable; rows without a usable
+      as-of date cannot count as verified.
+
+    Bad rows are reported as warnings, excluded from the merge, and the
+    remaining valid rows are still checked.
     """
     issues: list[IntegrityIssue] = []
     if factor_df is None:
@@ -264,6 +277,58 @@ def check_point_in_time(
         version_col = DEFAULT_VERSION_COL
 
     merge_keys = [code_col, version_col] if use_versions else [code_col]
+
+    evidence_ok = True
+    # ── Per-row input validation BEFORE the merge and date comparison.
+    # Empty keys must not match each other (pandas merges match NaN-to-NaN),
+    # and rows without a parseable as-of date cannot count as verified.
+    factor_df = factor_df.reset_index(drop=True)
+    bad_mask = pd.Series(False, index=factor_df.index)
+    bad_counts: dict[str, int] = {}
+
+    code_str = factor_df[code_col].astype("string").str.strip()
+    code_bad = code_str.isna() | (code_str == "")
+    if code_bad.any():
+        bad_mask |= code_bad
+        bad_counts["empty_code"] = int(code_bad.sum())
+
+    if use_versions:
+        ver_str = factor_df[version_col].astype("string").str.strip()
+        ver_bad = ver_str.isna() | (ver_str == "")
+        if ver_bad.any():
+            bad_mask |= ver_bad
+            bad_counts["empty_version"] = int(ver_bad.sum())
+
+    as_of_parsed = pd.to_datetime(factor_df[as_of_col], errors="coerce")
+    date_bad = as_of_parsed.isna()
+    if date_bad.any():
+        bad_mask |= date_bad
+        bad_counts["missing_or_unparseable_as_of_date"] = int(date_bad.sum())
+
+    if bad_mask.any():
+        issues.append(
+            IntegrityIssue(
+                code="PIT_INVALID_INPUT_ROWS",
+                severity="warning",
+                message=(
+                    f"{int(bad_mask.sum())} 行因子记录键或日期无效"
+                    "（空键不参与匹配，缺失或不可解析的 as_of 日期不算已验证，"
+                    "证据不足）"
+                ),
+                details={
+                    "n_bad_rows": int(bad_mask.sum()),
+                    "n_total_rows": int(len(factor_df)),
+                    "bad_reason_counts": bad_counts,
+                },
+            )
+        )
+        evidence_ok = False
+        if bad_mask.all():
+            return issues, False
+        factor_df = factor_df[~bad_mask].reset_index(drop=True)
+        as_of_parsed = as_of_parsed[~bad_mask].reset_index(drop=True)
+    factor_df["_pit_as_of_parsed"] = as_of_parsed
+
     # Ambiguity guard, scoped to the keys the factor actually references:
     # duplicates for announcements the factor never cites must not mask
     # violations elsewhere. For referenced keys with more than one
@@ -271,7 +336,6 @@ def check_point_in_time(
     # cannot be uniquely located — classify those keys as insufficient
     # evidence instead of pass or violation, while the remaining referenced
     # keys are still checked below.
-    evidence_ok = True
     referenced_keys = factor_df[merge_keys].drop_duplicates()
     ann_referenced = announcement_df.merge(referenced_keys, on=merge_keys, how="inner")
     dup_mask = ann_referenced.duplicated(subset=merge_keys)
@@ -338,7 +402,7 @@ def check_point_in_time(
     if known.empty:
         return issues, False
 
-    as_of = pd.to_datetime(known[as_of_col])
+    as_of = known["_pit_as_of_parsed"]
     announced = pd.to_datetime(known[announce_col])
     violated = known[announced > as_of]
     if not violated.empty:
