@@ -33,9 +33,16 @@ def _ic_two_sided_pvalue(
     """Two-sided normal-approximation p-value for the IC mean.
 
     H0: true IC == 0. Uses t = ic_mean / (ic_std / sqrt(n_obs)).
-    Returns None when the inputs cannot support a test.
+    Returns None when the inputs cannot support a test (missing, negative
+    or non-finite evidence).
     """
     if n_obs is None or n_obs < 3 or ic_std is None or ic_std <= 0:
+        return None
+    if not (
+        np.isfinite(ic_mean)
+        and np.isfinite(ic_std)
+        and np.isfinite(n_obs)
+    ):
         return None
     t_stat = ic_mean / (ic_std / np.sqrt(n_obs))
     p = 2.0 * (1.0 - _norm_cdf(abs(t_stat)))
@@ -331,6 +338,39 @@ class ValidationGate:
 
         return results
 
+    @staticmethod
+    def _ic_evidence_problem(f: dict[str, Any]) -> Optional[str]:
+        """Return a reason string when the record cannot support an IC
+        p-value; ``None`` when the evidence is well-formed.
+
+        Required before any p-value is computed: ``ic_mean`` finite,
+        ``ic_std`` finite and strictly positive, and ``n_observations`` a
+        finite positive integer.
+        """
+        n_obs = f.get("n_observations")
+        ic_mean = f.get("ic_mean")
+        ic_std = f.get("ic_std")
+
+        def _is_real_number(value: Any) -> bool:
+            return isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool)
+
+        if not _is_real_number(n_obs) or not np.isfinite(n_obs) or n_obs <= 0 or float(n_obs) != int(n_obs):
+            return (
+                "invalid IC p-value evidence: n_observations must be a finite "
+                f"positive integer, got {n_obs!r}"
+            )
+        if not _is_real_number(ic_mean) or not np.isfinite(ic_mean):
+            return (
+                "invalid IC p-value evidence: ic_mean must be finite, got "
+                f"{ic_mean!r}"
+            )
+        if not _is_real_number(ic_std) or not np.isfinite(ic_std) or ic_std <= 0:
+            return (
+                "invalid IC p-value evidence: ic_std must be finite and "
+                f"positive, got {ic_std!r}"
+            )
+        return None
+
     def _apply_multiple_testing(
         self,
         factors: list[dict[str, Any]],
@@ -362,15 +402,13 @@ class ValidationGate:
         insufficient: list[Optional[str]] = []  # per-trial evidence reason
 
         for f, _verdict in zip(factors, verdicts):
-            n_obs = f.get("n_observations")
-            ic_std = f.get("ic_std", 0.0)
-            if n_obs is None or ic_std is None or ic_std <= 0:
-                insufficient.append(
-                    "missing IC p-value evidence "
-                    "(n_observations or positive ic_std required)"
-                )
+            problem = self._ic_evidence_problem(f)
+            if problem is not None:
+                insufficient.append(problem)
                 raw_p_by_pos.append(None)
                 continue
+            n_obs = int(f["n_observations"])
+            ic_std = float(f["ic_std"])
             if n_obs < self.MIN_RELIABLE_OBSERVATIONS:
                 insufficient.append(
                     f"small sample (n={n_obs} < "
@@ -380,7 +418,7 @@ class ValidationGate:
                 raw_p_by_pos.append(None)
                 continue
             p = _ic_two_sided_pvalue(
-                f.get("ic_mean", 0.0), ic_std, n_obs
+                float(f["ic_mean"]), ic_std, n_obs
             )
             if p is None:
                 insufficient.append("missing IC p-value evidence")

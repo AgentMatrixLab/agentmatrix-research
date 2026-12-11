@@ -246,3 +246,76 @@ def test_internal_namespace_trial_id_cannot_collide():
         joined = " | ".join(verdict.fail_reasons)
         assert "adjusted p=0.0600" in joined
         assert "adjusted p=0.0400" not in joined
+
+
+@pytest.mark.parametrize("method", ["bonferroni", "fdr_bh"])
+@pytest.mark.parametrize(
+    "field, bad_value",
+    [
+        ("ic_mean", float("inf")),
+        ("ic_mean", float("-inf")),
+        ("ic_mean", float("nan")),
+        ("ic_std", float("inf")),
+        ("ic_std", float("nan")),
+        ("ic_std", 0.0),
+        ("ic_std", -0.1),
+        ("n_observations", float("nan")),
+        ("n_observations", float("inf")),
+        ("n_observations", 60.5),
+        ("n_observations", 0),
+        ("n_observations", -5),
+    ],
+)
+def test_invalid_ic_evidence_never_passes_under_correction(method, field, bad_value):
+    """Records with non-finite ic_mean, non-finite/non-positive ic_std or a
+    non-integer observation count must fail the corrected gate with a
+    stated reason — under both Bonferroni and FDR-BH."""
+    gate = ValidationGate()
+    record = _factor("bad", ic_mean=0.05)
+    record[field] = bad_value
+
+    verdict = gate.batch_evaluate([record], multiple_testing=method)[0]
+
+    assert verdict.passed is False
+    assert verdict.gates.get("ic_significance_corrected") is False
+    assert any("invalid IC p-value evidence" in r for r in verdict.fail_reasons)
+
+
+@pytest.mark.parametrize("method", ["bonferroni", "fdr_bh"])
+def test_invalid_records_do_not_affect_legal_batch_mates(method):
+    """A legal record in the same batch keeps a finite adjusted p-value and
+    its own conclusion; the invalid record's bad values must not poison the
+    correction math."""
+    gate = ValidationGate()
+    legal = _factor("legal", ic_mean=0.05)
+    bad = _factor("bad", ic_mean=float("nan"), ic_std=0.10)
+
+    verdicts = gate.batch_evaluate([legal, bad], multiple_testing=method)
+
+    legal_v, bad_v = verdicts
+    assert bad_v.passed is False
+    assert bad_v.gates.get("ic_significance_corrected") is False
+    assert any("invalid IC p-value evidence" in r for r in bad_v.fail_reasons)
+    # The legal record is unaffected: its corrected gate is significant
+    # with a finite adjusted p — no nan leaked into the correction math.
+    assert legal_v.passed is True
+    assert legal_v.gates.get("ic_significance_corrected") is True
+    corrected_reason = next(
+        r for r in legal_v.pass_reasons if "correction" in r
+    )
+    assert "nan" not in corrected_reason.lower()
+    assert all("nan" not in r.lower() for r in legal_v.fail_reasons)
+    assert all("adjusted p=nan" not in r.lower() for r in bad_v.fail_reasons)
+    # Batch-wide trial count is preserved (m=2), matching a clean batch.
+    solo = gate.batch_evaluate(
+        [dict(legal), _factor("other", ic_mean=0.001)], multiple_testing=method
+    )
+    assert solo[0].passed is True
+
+
+def test_pvalue_helper_rejects_non_finite_inputs():
+    assert _ic_two_sided_pvalue(float("inf"), 0.1, 60) is None
+    assert _ic_two_sided_pvalue(float("nan"), 0.1, 60) is None
+    assert _ic_two_sided_pvalue(0.05, float("nan"), 60) is None
+    assert _ic_two_sided_pvalue(0.05, float("inf"), 60) is None
+    assert _ic_two_sided_pvalue(0.05, 0.1, float("nan")) is None
