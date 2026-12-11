@@ -351,3 +351,82 @@ def test_null_ic_mean_fails_before_scoring_keeps_denominator(method, bad_first):
     assert by_name["good"].gates["ic_significance_corrected"] is True
     # Denominator still covers the whole batch (m=2), bad record included.
     assert any("m=2" in r for r in by_name["good"].pass_reasons)
+
+
+def _summary_data_rows(report: str) -> list[str]:
+    """Table data rows (excluding header and separator)."""
+    return [
+        line for line in report.splitlines()
+        if line.startswith("| ")
+        and "Factor" not in line
+        and not set(line) <= {"|", "-", " "}
+    ]
+
+
+@pytest.mark.parametrize("method", ["bonferroni", "fdr_bh"])
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_summary_markdown_renders_mixed_batch(method, bad_first):
+    """batch_evaluate returns one pass + one fail in input order with the
+    correction denominator m=2; passing the SAME verdicts to
+    summary_markdown yields a full string with two table rows, a 1/2 pass
+    count and the failure reason visible."""
+    bad = _factor("broken", ic_mean=None)
+    good = _factor("clean", ic_mean=0.05)
+    factors = [dict(bad), dict(good)] if bad_first else [dict(good), dict(bad)]
+
+    verdicts = ValidationGate().batch_evaluate(factors, multiple_testing=method)
+
+    expected_order = ["broken", "clean"] if bad_first else ["clean", "broken"]
+    assert [v.factor_name for v in verdicts] == expected_order
+    by_name = {v.factor_name: v for v in verdicts}
+    assert by_name["broken"].passed is False
+    assert by_name["clean"].passed is True
+    assert any("m=2" in r for r in by_name["clean"].pass_reasons)
+
+    report = ValidationGate().summary_markdown(verdicts)
+    assert isinstance(report, str) and report
+    data_rows = _summary_data_rows(report)
+    assert len(data_rows) == 2
+    assert "**1/2 factors passed**" in report
+    assert "### ❌ Failures" in report
+    assert any("ic_mean must be finite" in line for line in report.splitlines())
+    # The broken record's IC fields show N/A, never a fabricated zero.
+    broken_row = next(line for line in data_rows if "broken" in line)
+    assert "N/A" in broken_row
+    assert "0.0000" not in broken_row
+    # The legal record keeps the existing precision.
+    clean_row = next(line for line in data_rows if "clean" in line)
+    assert "0.0500" in clean_row
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"ic_mean": "oops"},           # non-numeric text mean
+        {"ic_mean": float("inf")},     # non-finite mean
+        {"ic_std": 0.0},               # legal mean, ic_std=0 -> ic_ir=None
+    ],
+)
+def test_summary_markdown_na_for_invalid_fields(bad_kwargs):
+    """The report must not crash on invalid/uncomputed IC fields: they show
+    N/A (not zero), legal IC values keep their precision, and rendering the
+    report leaves the verdicts unchanged."""
+    good = _factor("clean", ic_mean=0.05)
+    bad_kwargs = {"ic_mean": 0.05, **bad_kwargs}
+    bad = _factor("broken", **bad_kwargs)
+
+    verdicts = ValidationGate().batch_evaluate(
+        [dict(good), dict(bad)], multiple_testing="bonferroni"
+    )
+    before = [v.to_dict() for v in verdicts]
+
+    report = ValidationGate().summary_markdown(verdicts)  # must not raise
+
+    after = [v.to_dict() for v in verdicts]
+    assert before == after
+    data_rows = _summary_data_rows(report)
+    broken_row = next(line for line in data_rows if "broken" in line)
+    assert "N/A" in broken_row
+    assert "0.0000" not in broken_row
+    clean_row = next(line for line in data_rows if "clean" in line)
+    assert "0.0500" in clean_row

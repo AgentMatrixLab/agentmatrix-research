@@ -504,6 +504,23 @@ class ValidationGate:
                 )
                 verdict.passed = False
 
+    @staticmethod
+    def _format_metric(value: Any, spec: str) -> str:
+        """Format one numeric metric for the summary table.
+
+        ``None``, non-numeric values and non-finite numbers are invalid or
+        uncomputed evidence: they render as ``N/A`` — never as a fabricated
+        zero. Legal numeric values keep the caller's format spec (existing
+        precision).
+        """
+        if isinstance(value, bool) or value is None:
+            return "N/A"
+        if not isinstance(value, (int, float, np.integer, np.floating)):
+            return "N/A"
+        if not np.isfinite(value):
+            return "N/A"
+        return format(value, spec)
+
     def summary_markdown(self, verdicts: list[GateVerdict]) -> str:
         """Render batch results as markdown table."""
         passed = sum(1 for v in verdicts if v.passed)
@@ -518,11 +535,13 @@ class ValidationGate:
             f"|--------|---------|-------|-----|-------|---------|",
         ]
         for v in verdicts:
+            ic_mean_str = self._format_metric(v.ic_mean, ".4f")
+            ic_ir_str = self._format_metric(v.ic_ir, ".2f")
             oos_str = f"{v.oos_retention:.0%}" if v.oos_retention else "N/A"
             decay_str = f"{v.decay_pct:.1%}" if v.decay_pct else "N/A"
             icon = "✅" if v.passed else "❌"
             lines.append(
-                f"| {v.factor_name} | {v.ic_mean:.4f} | {v.ic_ir:.2f} | {oos_str} | {decay_str} | {icon} |"
+                f"| {v.factor_name} | {ic_mean_str} | {ic_ir_str} | {oos_str} | {decay_str} | {icon} |"
             )
         lines.append("")
 
