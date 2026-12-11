@@ -1,6 +1,10 @@
 PYTHON ?= python
 VALIDATION_CONFIG ?= configs/validation_gates.yaml
 
+# Keep factor validation as the default goal so `make FACTOR=...` still
+# validates a factor now that `install` is a regular target.
+.DEFAULT_GOAL := validate
+
 .PHONY: install
 install:
 	$(PYTHON) -m pip install -r requirements-factor-lab.txt -r requirements-dev.txt
