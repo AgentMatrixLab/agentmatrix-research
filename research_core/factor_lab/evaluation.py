@@ -322,6 +322,244 @@ def flag_redundant_factors(
     return sorted(redundant, key=lambda x: -x[2])
 
 
+# ─── Incremental (Marginal) Factor Evaluation ───────────────────
+
+#: Residual variance below ``RESIDUAL_VAR_EPS * var(candidate)`` is treated
+#: as "fully explained by the existing set". The threshold is RELATIVE to
+#: the candidate's own cross-sectional scale so the classification is
+#: invariant to positive rescaling of the candidate (e.g. ×1e-8).
+RESIDUAL_VAR_EPS = 1e-12
+
+
+@dataclass(slots=True)
+class IncrementalEvaluationResult:
+    """Marginal contribution of a candidate factor given an existing factor set.
+
+    The candidate is orthogonalized against the existing factors date by date
+    (cross-sectional OLS residual); the residual IC measures the alpha that is
+    NOT already captured by the existing set.
+    """
+    candidate_name: str
+    existing_names: list[str]
+    raw_mean_rank_ic: float  # candidate IC before orthogonalization (same dates)
+    incremental_mean_rank_ic: float  # residual IC after orthogonalization
+    incremental_ratio: float  # incremental / raw (NaN when raw is ~0)
+    mean_r_squared: float  # avg share of candidate variance explained by existing set
+    n_dates_used: int = 0
+    n_dates_skipped: int = 0
+    n_candidate_dates: int = 0  # coverage baseline: candidate dates BEFORE joins
+    skip_reasons: dict[str, int] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+
+def _require_unique_date_code(df: pd.DataFrame, source: str, *, date_col: str, code_col: str) -> None:
+    """Reject duplicated (date, code) rows instead of silently joining them."""
+    dup_mask = df.duplicated(subset=[date_col, code_col])
+    if dup_mask.any():
+        examples = df.loc[dup_mask, [date_col, code_col]].head(5).to_dict(orient="records")
+        raise ValueError(
+            f"{source} table has duplicated (date, code) rows — deduplicate "
+            f"upstream before incremental evaluation. Examples: {examples}"
+        )
+
+
+def incremental_factor_evaluation(
+    candidate_df: pd.DataFrame,
+    existing_dfs: dict[str, pd.DataFrame],
+    return_col: str = "next_return",
+    *,
+    date_col: str = "date",
+    code_col: str = "code",
+    factor_col: str = "factor_value",
+) -> IncrementalEvaluationResult:
+    """Evaluate the incremental (marginal) value of a candidate factor.
+
+    For each date, the candidate factor is regressed cross-sectionally on the
+    existing factor set (with intercept); the residuals are correlated
+    (Spearman) with next-period returns to obtain the *incremental IC* —
+    the predictive power left after the existing factors are accounted for.
+
+    Input contract: both the candidate table and every existing-factor table
+    must have unique (date, code) rows — duplicates raise ``ValueError``
+    naming the offending table (no silent deduplication).
+
+    Finite-value mask: before the per-date minimum-stock check, OLS and
+    Spearman ranking, candidate values, all existing factor values and
+    returns must be finite — rows with ``±inf`` (or NaN) in any of these
+    columns are dropped, so results match a control with those rows
+    explicitly removed.
+
+    Coverage accounting: the baseline is the candidate's own dates BEFORE
+    any join; ``n_dates_used + n_dates_skipped == n_candidate_dates`` always
+    holds, and ``skip_reasons`` distinguishes whole-day no-intersection,
+    all-NaN returns, insufficient valid stocks, collinear existing factors,
+    constant candidate cross-sections and fully-explained cross-sections
+    (residual variance negligible RELATIVE to the candidate's own scale).
+
+    Args:
+        candidate_df: Long-panel [date, code, factor_value, next_return].
+        existing_dfs: {name: df} each with [date, code, factor_value].
+        return_col: forward-return column in candidate_df.
+
+    Returns:
+        IncrementalEvaluationResult with raw vs incremental mean Rank IC,
+        mean R² of the existing set, and per-date coverage counts.
+    """
+    if not existing_dfs:
+        raise ValueError("existing_dfs must contain at least one factor")
+
+    _require_unique_date_code(candidate_df, "candidate", date_col=date_col, code_col=code_col)
+    for name, fdf in existing_dfs.items():
+        _require_unique_date_code(fdf, f"existing factor {name!r}", date_col=date_col, code_col=code_col)
+
+    existing_names = list(existing_dfs.keys())
+    factor_cols = ["__candidate__", *existing_names]
+    min_stocks = len(existing_names) + 2
+
+    # Coverage baseline: the candidate's own dates BEFORE any join.
+    candidate_dates = sorted(candidate_df[date_col].dropna().unique())
+    n_candidate_dates = len(candidate_dates)
+
+    cand = candidate_df[[date_col, code_col, factor_col, return_col]].rename(
+        columns={factor_col: "__candidate__"}
+    )
+    merged = cand
+    for name, fdf in existing_dfs.items():
+        merged = merged.merge(
+            fdf[[date_col, code_col, factor_col]].rename(columns={factor_col: name}),
+            on=[date_col, code_col],
+            how="inner",
+        )
+    if merged.empty:
+        return IncrementalEvaluationResult(
+            candidate_name="candidate",
+            existing_names=existing_names,
+            raw_mean_rank_ic=float("nan"),
+            incremental_mean_rank_ic=float("nan"),
+            incremental_ratio=float("nan"),
+            mean_r_squared=float("nan"),
+            n_dates_used=0,
+            n_dates_skipped=n_candidate_dates,
+            n_candidate_dates=n_candidate_dates,
+            skip_reasons={"no_overlap": n_candidate_dates} if n_candidate_dates else {},
+            warnings=["No overlapping (date, code) rows between candidate and existing factors"],
+        )
+
+    # Coerce factor and return columns to numeric ONCE, before any per-date
+    # check: object columns holding pd.NA (or non-numeric strings) and
+    # nullable Float64 columns must behave exactly like float64 + NaN, so
+    # the finite mask below — not the dtype — decides which rows are usable.
+    # Non-numeric values coerce to NaN and are dropped by the finite mask;
+    # ±inf survives coercion and is dropped there too.
+    numeric_cols = factor_cols + [return_col]
+    for col in numeric_cols:
+        merged[col] = pd.to_numeric(merged[col], errors="coerce")
+
+    raw_ics: list[float] = []
+    incr_ics: list[float] = []
+    r_squareds: list[float] = []
+    n_skipped = 0
+    skip_reasons: dict[str, int] = {}
+
+    def _skip(reason: str) -> None:
+        nonlocal n_skipped
+        n_skipped += 1
+        skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
+
+    merged_by_date = {date: group for date, group in merged.groupby(date_col, sort=True)}
+    for date in candidate_dates:
+        group = merged_by_date.get(date)
+        if group is None or group.empty:
+            _skip("no_overlap")  # whole-day no intersection after joins
+            continue
+        if group[return_col].notna().sum() == 0:
+            _skip("empty_returns")  # every return on this date is NaN
+            continue
+        if np.isfinite(group[return_col].to_numpy(dtype=float)).sum() == 0:
+            _skip("empty_returns")  # every return on this date is non-finite
+            continue
+        valid = group.dropna(subset=factor_cols + [return_col])
+        # Finite-value mask BEFORE the min-stock check, OLS and Spearman
+        # ranking: candidate values, all existing factor values and returns
+        # must be finite; ±inf rows are dropped exactly like explicit NaN
+        # rows, so results match a control with those rows removed.
+        finite_mask = np.isfinite(
+            valid[factor_cols + [return_col]].to_numpy(dtype=float)
+        ).all(axis=1)
+        valid = valid[finite_mask]
+        if len(valid) < min_stocks:
+            _skip("insufficient_stocks")
+            continue
+        y = valid["__candidate__"].to_numpy(dtype=float)
+        var_y = float(np.var(y))
+        if not np.isfinite(var_y) or var_y <= 0.0:
+            _skip("constant_candidate")  # constant candidate cross-section
+            continue
+        X = np.column_stack(
+            [np.ones(len(valid))] + [valid[name].to_numpy(dtype=float) for name in existing_names]
+        )
+        coefficients, _, rank, _ = np.linalg.lstsq(X, y, rcond=None)
+        if rank < X.shape[1]:
+            _skip("collinear_existing")  # existing factors collinear on this cross-section
+            continue
+        residuals = y - X @ coefficients
+        # Negligibility is judged RELATIVE to the candidate's own scale so
+        # the classification survives positive rescaling of the candidate.
+        if float(np.var(residuals)) <= RESIDUAL_VAR_EPS * var_y:
+            _skip("fully_explained")  # candidate fully explained by existing set
+            continue
+
+        explained = float(np.var(X @ coefficients) / var_y)
+        r_squareds.append(min(max(explained, 0.0), 1.0))
+
+        residual_ic = pd.Series(residuals, index=valid.index).corr(valid[return_col], method="spearman")
+        raw_ic = valid["__candidate__"].corr(valid[return_col], method="spearman")
+        if not np.isnan(residual_ic):
+            incr_ics.append(float(residual_ic))
+            raw_ics.append(float(raw_ic))
+        else:
+            _skip("nan_ic")
+
+    warnings: list[str] = []
+    if not incr_ics:
+        return IncrementalEvaluationResult(
+            candidate_name="candidate",
+            existing_names=existing_names,
+            raw_mean_rank_ic=float("nan"),
+            incremental_mean_rank_ic=float("nan"),
+            incremental_ratio=float("nan"),
+            mean_r_squared=float("nan"),
+            n_dates_used=0,
+            n_dates_skipped=n_skipped,
+            n_candidate_dates=n_candidate_dates,
+            skip_reasons=skip_reasons,
+            warnings=["No usable cross-sections after joins and filters"],
+        )
+
+    raw_mean = float(np.mean(raw_ics))
+    incr_mean = float(np.mean(incr_ics))
+    ratio = incr_mean / raw_mean if abs(raw_mean) > 1e-9 else float("nan")
+    if np.isnan(ratio):
+        warnings.append("Raw mean Rank IC is ~0; incremental_ratio is not meaningful")
+    if skip_reasons:
+        breakdown = ", ".join(f"{reason}={count}" for reason, count in sorted(skip_reasons.items()))
+        warnings.append(f"{n_skipped} candidate date(s) skipped: {breakdown}")
+
+    return IncrementalEvaluationResult(
+        candidate_name="candidate",
+        existing_names=existing_names,
+        raw_mean_rank_ic=raw_mean,
+        incremental_mean_rank_ic=incr_mean,
+        incremental_ratio=ratio,
+        mean_r_squared=float(np.mean(r_squareds)),
+        n_dates_used=len(incr_ics),
+        n_dates_skipped=n_skipped,
+        n_candidate_dates=n_candidate_dates,
+        skip_reasons=skip_reasons,
+        warnings=warnings,
+    )
+
+
 # ─── Full Evaluation ────────────────────────────────────────────
 
 def evaluate_factor(
@@ -488,7 +726,8 @@ __all__ = [
     "SectorNeutralityResult", "FactorEvaluationReport",
     "compute_ic", "evaluate_ic", "compute_turnover",
     "test_sector_neutrality", "compute_factor_correlation",
-    "flag_redundant_factors", "evaluate_factor", "evaluation_summary",
+    "flag_redundant_factors", "incremental_factor_evaluation",
+    "evaluate_factor", "evaluation_summary",
     "build_factor_evaluation_report", "build_alpha101_evaluation_report",
     "compute_forward_returns",
 ]
