@@ -343,3 +343,87 @@ def test_report_status_insufficient_evidence_on_half_survivorship_inputs():
     report = run_integrity_checks("half_survivorship", universe_codes={"000001"})
     assert report.status == STATUS_INSUFFICIENT_EVIDENCE
     assert not report.passed
+
+
+def test_pit_zero_row_factor_evidence_is_insufficient():
+    # PIT check requested with a zero-row factor evidence table: there is
+    # nothing to verify, so the result is insufficient evidence — never a
+    # clean pass.
+    factor_df = pd.DataFrame(columns=["as_of_date", "code"])
+    announcement_df = pd.DataFrame(
+        {"code": ["000001"], "announcement_date": pd.to_datetime(["2024-01-05"])}
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_EVIDENCE_MISSING" in codes
+
+    report = run_integrity_checks("empty", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert report.passed is False
+
+
+def test_pit_unreferenced_duplicate_announcements_do_not_mask_violation():
+    # Factor A explicitly uses a future announcement. Adding duplicate
+    # announcements for unreferenced code B must NOT turn the violation into
+    # ambiguous-evidence: the result stays rejected with PIT_VIOLATION both
+    # before and after B's duplicates are added.
+    factor_df = pd.DataFrame(
+        {"code": ["A", "A"], "as_of_date": pd.to_datetime(["2026-01-05", "2026-01-05"])}
+    )
+    ann_clean = pd.DataFrame(
+        {"code": ["A"], "announcement_date": pd.to_datetime(["2026-06-01"])}
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, ann_clean)
+    assert evidence_ok is True
+    assert "PIT_VIOLATION" in {i.code for i in issues}
+
+    ann_with_b = pd.DataFrame(
+        {
+            "code": ["A", "B", "B"],
+            "announcement_date": pd.to_datetime(
+                ["2026-06-01", "2026-01-01", "2026-02-01"]
+            ),
+        }
+    )
+    issues_b, evidence_ok_b = check_point_in_time(factor_df, ann_with_b)
+    assert evidence_ok_b is True
+    assert "PIT_VIOLATION" in {i.code for i in issues_b}
+    assert "PIT_AMBIGUOUS_ANNOUNCEMENT" not in {i.code for i in issues_b}
+
+    before = run_integrity_checks("f", factor_df=factor_df, announcement_df=ann_clean)
+    after = run_integrity_checks("f", factor_df=factor_df, announcement_df=ann_with_b)
+    assert before.status == STATUS_FAIL and after.status == STATUS_FAIL
+    before_codes = {i.code for i in before.issues}
+    after_codes = {i.code for i in after.issues}
+    assert "PIT_VIOLATION" in before_codes and "PIT_VIOLATION" in after_codes
+    assert "PIT_AMBIGUOUS_ANNOUNCEMENT" not in after_codes
+
+
+def test_pit_ambiguous_referenced_key_does_not_block_other_keys():
+    # A is referenced and has duplicated announcements (ambiguous), while C
+    # is referenced with a clean future announcement. The ambiguous key must
+    # not prevent the violation on C from being detected.
+    factor_df = pd.DataFrame(
+        {
+            "code": ["A", "C"],
+            "as_of_date": pd.to_datetime(["2026-01-05", "2026-01-05"]),
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["A", "A", "C"],
+            "announcement_date": pd.to_datetime(
+                ["2026-01-01", "2026-02-01", "2026-06-01"]
+            ),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_AMBIGUOUS_ANNOUNCEMENT" in codes
+    assert "PIT_VIOLATION" in codes
+
+    report = run_integrity_checks("f", factor_df=factor_df, announcement_df=announcement_df)
+    assert report.status == STATUS_FAIL
+    assert not report.passed

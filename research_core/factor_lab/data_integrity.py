@@ -212,8 +212,21 @@ def check_point_in_time(
     classify the result as insufficient evidence rather than a clean pass.
     """
     issues: list[IntegrityIssue] = []
-    if factor_df is None or factor_df.empty:
+    if factor_df is None:
         return issues, True
+    if factor_df.empty:
+        # PIT check was requested but the factor evidence table has zero
+        # rows: there is nothing to verify, so the evidence is insufficient
+        # rather than a clean pass.
+        issues.append(
+            IntegrityIssue(
+                code="PIT_EVIDENCE_MISSING",
+                severity="warning",
+                message="因子证据表为空（0 行），无法核对时点（证据不足）",
+                details={"n_factor_rows": 0},
+            )
+        )
+        return issues, False
     if announcement_df is None or announcement_df.empty:
         issues.append(
             IntegrityIssue(
@@ -251,21 +264,27 @@ def check_point_in_time(
         version_col = DEFAULT_VERSION_COL
 
     merge_keys = [code_col, version_col] if use_versions else [code_col]
-    # Ambiguity guard: if the announcement frame holds more than one row per
-    # merge key, the announcement a factor row actually relies on cannot be
-    # uniquely located. A factor legitimately using the earliest announcement
-    # must not be judged by a later one — classify as insufficient evidence
-    # instead of pass or violation.
-    if announcement_df.duplicated(subset=merge_keys).any():
-        dup_mask = announcement_df.duplicated(subset=merge_keys)
-        dup_keys = announcement_df.loc[dup_mask, merge_keys].drop_duplicates()
+    # Ambiguity guard, scoped to the keys the factor actually references:
+    # duplicates for announcements the factor never cites must not mask
+    # violations elsewhere. For referenced keys with more than one
+    # announcement row, the announcement a factor row actually relies on
+    # cannot be uniquely located — classify those keys as insufficient
+    # evidence instead of pass or violation, while the remaining referenced
+    # keys are still checked below.
+    evidence_ok = True
+    referenced_keys = factor_df[merge_keys].drop_duplicates()
+    ann_referenced = announcement_df.merge(referenced_keys, on=merge_keys, how="inner")
+    dup_mask = ann_referenced.duplicated(subset=merge_keys)
+    if dup_mask.any():
+        dup_keys = ann_referenced.loc[dup_mask, merge_keys].drop_duplicates()
         if use_versions:
             message = (
-                "公告数据存在重复的（股票, 版本）记录，无法唯一定位因子引用的公告（证据不足）"
+                "公告数据在因子引用的（股票, 版本）上存在重复记录，"
+                "无法唯一定位因子引用的公告（证据不足）"
             )
         else:
             message = (
-                "公告数据缺少版本列且同一股票存在多份公告，"
+                "公告数据缺少版本列且因子引用的股票存在多份公告，"
                 "无法唯一定位因子引用的公告（证据不足）"
             )
         issues.append(
@@ -279,9 +298,20 @@ def check_point_in_time(
                 },
             )
         )
-        return issues, False
-    evidence_ok = True
-    merged = factor_df.merge(announcement_df, on=merge_keys, how="left")
+        evidence_ok = False
+        # Drop the ambiguous keys from BOTH frames so the remaining
+        # referenced keys are still verified instead of being blocked.
+        ann_referenced = ann_referenced.merge(
+            dup_keys, on=merge_keys, how="left", indicator=True
+        )
+        ann_referenced = ann_referenced[ann_referenced["_merge"] == "left_only"].drop(
+            columns="_merge"
+        )
+        factor_df = factor_df.merge(dup_keys, on=merge_keys, how="left", indicator=True)
+        factor_df = factor_df[factor_df["_merge"] == "left_only"].drop(columns="_merge")
+        if factor_df.empty:
+            return issues, evidence_ok
+    merged = factor_df.merge(ann_referenced, on=merge_keys, how="left")
     missing = merged[merged[announce_col].isna()]
     if not missing.empty:
         evidence_ok = False

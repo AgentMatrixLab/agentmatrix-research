@@ -205,3 +205,59 @@ def test_ambiguous_announcements_route_to_needs_human(
     issue_codes = {issue["code"] for issue in result["integrity"]["issues"]}
     assert "PIT_AMBIGUOUS_ANNOUNCEMENT" in issue_codes
     assert "PIT_VIOLATION" not in issue_codes
+
+
+def test_zero_row_factor_evidence_routes_to_needs_human(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    """PIT requested with a zero-row factor evidence table: the official
+    entry must route to needs_human (insufficient evidence), never proceed
+    as a clean pass."""
+    config_path = _config_in_tmp(tmp_path, test_config)
+    empty_factor_df = pd.DataFrame(columns=["as_of_date", "code"])
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_factor_df=empty_factor_df,
+    )
+
+    assert result["status"] == "needs_human"
+    assert result["integrity"]["status"] == "insufficient_evidence"
+    codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_EVIDENCE_MISSING" in codes
+
+
+def test_unreferenced_duplicate_announcements_keep_rejection(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    """Factor A explicitly uses a future announcement; duplicate
+    announcements for unreferenced code B must not downgrade the rejection
+    to needs_human — the submission stays rejected with PIT_VIOLATION."""
+    config_path = _config_in_tmp(tmp_path, test_config)
+    pit_factor_df = pd.DataFrame(
+        {"as_of_date": [pd.Timestamp("2014-01-10")], "code": [synthetic_panel["code"].iloc[0]]}
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": [synthetic_panel["code"].iloc[0], "999999", "999999"],
+            "announcement_date": pd.to_datetime(
+                ["2014-06-01", "2013-01-01", "2013-06-01"]
+            ),
+        }
+    )
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_factor_df=pit_factor_df,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] == "rejected"
+    assert "gate0_data_integrity" in result["failed_gates"]
+    issue_codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_VIOLATION" in issue_codes
+    assert "PIT_AMBIGUOUS_ANNOUNCEMENT" not in issue_codes
