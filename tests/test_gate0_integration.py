@@ -144,3 +144,64 @@ def test_default_call_without_integrity_inputs_is_unchanged(
     assert result["status"] in {"validated", "rejected", "needs_human"}
     assert "gate0_data_integrity" not in result.get("failed_gates", [])
     assert "gate0_data_integrity" not in result["manifest"]
+
+
+def test_factor_df_only_still_triggers_gate0(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    """Passing only ``integrity_factor_df`` must still run Gate 0.
+
+    Regression: the entry previously checked only expression/announcement/
+    universe/delisted inputs, so a caller supplying just the factor PIT table
+    silently skipped Gate 0 entirely.
+    """
+    config_path = _config_in_tmp(tmp_path, test_config)
+    pit_factor_df = synthetic_panel.rename(columns={"date": "as_of_date"})[
+        ["as_of_date", "code"]
+    ].head(50)
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        integrity_factor_df=pit_factor_df,
+    )
+
+    assert result["status"] == "needs_human"
+    assert "Gate 0" in result["reason"]
+    assert result["integrity"]["status"] == "insufficient_evidence"
+    codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_EVIDENCE_MISSING" in codes
+    needs_human = json.loads(Path(result["artifact"]).read_text(encoding="utf-8"))
+    assert needs_human["status"] == "needs_human"
+
+
+def test_ambiguous_announcements_route_to_needs_human(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    """Same stock with two announcements and no version column: the factor
+    row's announcement cannot be uniquely located -> needs_human, and the
+    later announcement must NOT be judged as a look-ahead violation."""
+    config_path = _config_in_tmp(tmp_path, test_config)
+    codes = synthetic_panel["code"].unique()
+    announcement_df = pd.DataFrame(
+        {
+            "code": list(codes) + list(codes),
+            "announcement_date": pd.to_datetime(
+                ["2013-12-31"] * len(codes) + ["2014-06-01"] * len(codes)
+            ),
+        }
+    )
+
+    result = execute_validation(
+        "turnover_20d",
+        config_path=config_path,
+        panel=synthetic_panel,
+        announcement_df=announcement_df,
+    )
+
+    assert result["status"] == "needs_human"
+    assert result["integrity"]["status"] == "insufficient_evidence"
+    issue_codes = {issue["code"] for issue in result["integrity"]["issues"]}
+    assert "PIT_AMBIGUOUS_ANNOUNCEMENT" in issue_codes
+    assert "PIT_VIOLATION" not in issue_codes

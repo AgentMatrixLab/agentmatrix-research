@@ -251,6 +251,35 @@ def check_point_in_time(
         version_col = DEFAULT_VERSION_COL
 
     merge_keys = [code_col, version_col] if use_versions else [code_col]
+    # Ambiguity guard: if the announcement frame holds more than one row per
+    # merge key, the announcement a factor row actually relies on cannot be
+    # uniquely located. A factor legitimately using the earliest announcement
+    # must not be judged by a later one — classify as insufficient evidence
+    # instead of pass or violation.
+    if announcement_df.duplicated(subset=merge_keys).any():
+        dup_mask = announcement_df.duplicated(subset=merge_keys)
+        dup_keys = announcement_df.loc[dup_mask, merge_keys].drop_duplicates()
+        if use_versions:
+            message = (
+                "公告数据存在重复的（股票, 版本）记录，无法唯一定位因子引用的公告（证据不足）"
+            )
+        else:
+            message = (
+                "公告数据缺少版本列且同一股票存在多份公告，"
+                "无法唯一定位因子引用的公告（证据不足）"
+            )
+        issues.append(
+            IntegrityIssue(
+                code="PIT_AMBIGUOUS_ANNOUNCEMENT",
+                severity="warning",
+                message=message,
+                details={
+                    "n_ambiguous_keys": int(dup_keys.shape[0]),
+                    "ambiguous_keys": dup_keys.head(20).to_dict(orient="records"),
+                },
+            )
+        )
+        return issues, False
     evidence_ok = True
     merged = factor_df.merge(announcement_df, on=merge_keys, how="left")
     missing = merged[merged[announce_col].isna()]

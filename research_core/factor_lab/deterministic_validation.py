@@ -1174,6 +1174,7 @@ def execute_validation(
             for value in (
                 integrity_expression,
                 announcement_df,
+                integrity_factor_df,
                 universe_codes,
                 delisted_codes,
             )

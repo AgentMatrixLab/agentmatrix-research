@@ -216,6 +216,57 @@ def test_pit_code_only_matching_still_works():
     assert evidence_ok is True
 
 
+def test_pit_multiple_announcements_without_version_is_insufficient_evidence():
+    # Same stock announced twice; the factor row legitimately relies on the
+    # FIRST announcement (before as_of). Without a version column the
+    # announcement cannot be uniquely located, so the result must be
+    # insufficient evidence — never a false PIT_VIOLATION or a clean pass.
+    factor_df = pd.DataFrame(
+        {"code": ["000001"], "as_of_date": pd.to_datetime(["2024-02-01"])}
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["000001", "000001"],
+            "announcement_date": pd.to_datetime(["2024-01-05", "2024-03-01"]),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_AMBIGUOUS_ANNOUNCEMENT" in codes
+    assert "PIT_VIOLATION" not in codes
+
+    report = run_integrity_checks(
+        "f", factor_df=factor_df, announcement_df=announcement_df
+    )
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert report.passed is False
+
+
+def test_pit_duplicate_code_version_pairs_are_insufficient_evidence():
+    # Even with version columns, duplicated (code, version) rows cannot be
+    # uniquely located -> insufficient evidence.
+    factor_df = pd.DataFrame(
+        {
+            "code": ["000001"],
+            "announcement_version": ["v1"],
+            "as_of_date": pd.to_datetime(["2024-02-01"]),
+        }
+    )
+    announcement_df = pd.DataFrame(
+        {
+            "code": ["000001", "000001"],
+            "announcement_version": ["v1", "v1"],
+            "announcement_date": pd.to_datetime(["2024-01-05", "2024-01-05"]),
+        }
+    )
+    issues, evidence_ok = check_point_in_time(factor_df, announcement_df)
+    assert evidence_ok is False
+    codes = {i.code for i in issues}
+    assert "PIT_AMBIGUOUS_ANNOUNCEMENT" in codes
+    assert "PIT_VIOLATION" not in codes
+
+
 def test_pit_missing_announcement_data_is_insufficient_evidence():
     factor_df = pd.DataFrame(
         {"code": ["000001"], "as_of_date": pd.to_datetime(["2024-02-01"])}
