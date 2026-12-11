@@ -101,6 +101,18 @@ python -m research_core.factor_lab.cli run-factor-research --factor-set wq101 --
 python -m research_core.strategy_engine.cli build-alpha-strategy --validated-run runtime/factor_lab/jobs/<job_id>.json --rebalance-frequency daily --top-n 50
 ```
 
+### Install and Run the Tests
+
+```bash
+make install          # runtime (requirements-factor-lab.txt) + dev (pytest) dependencies
+make test             # same directories as the CI unit-test step: research_core/factor_lab/ tests/
+```
+
+`make test` mirrors the "Run unit tests [Layer 1: Formula]" step in
+`.github/workflows/factor-validation.yml`, so local runs and CI cover the
+same test paths. Requires #136 (`pyarrow` declared in
+`requirements-factor-lab.txt`) for a fresh environment.
+
 ### Deterministic Single-Factor Validation
 
 Configure RQData credentials in the local environment, then run:
