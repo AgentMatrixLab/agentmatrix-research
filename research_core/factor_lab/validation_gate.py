@@ -316,10 +316,17 @@ class ValidationGate:
             )
             results.append(verdict)
 
-        if multiple_testing in ("fdr_bh", "bonferroni"):
+        if multiple_testing is None:
+            pass  # Correction disabled — backward compatible default.
+        elif multiple_testing in ("fdr_bh", "bonferroni"):
             self._apply_multiple_testing(
                 factors, results, method=multiple_testing,
                 n_trials=n_trials, alpha=alpha,
+            )
+        else:
+            raise ValueError(
+                f"unknown multiple_testing method {multiple_testing!r}: "
+                "expected None (off), 'fdr_bh' or 'bonferroni'"
             )
 
         return results
@@ -335,9 +342,10 @@ class ValidationGate:
     ) -> None:
         """Attach an IC-significance-corrected gate to every verdict.
 
-        Trials are tracked by unique trial IDs (position-derived unless the
-        caller supplies ``trial_id``), never by factor name, so duplicate
-        names cannot collide or overwrite each other's correction results.
+        The correction input is indexed by INTERNAL position-derived keys
+        only; caller-supplied ``trial_id`` values are never used as
+        correction keys, so a trial_id can never collide with (or
+        overwrite) another trial's correction entry.
 
         The default correction covers the ENTIRE submission batch
         (``len(factors)``), not just the trials with computable p-values.
@@ -347,21 +355,13 @@ class ValidationGate:
         failure, missing evidence (no computable IC p-value) and
         small-sample unreliability all force ``passed=False``.
         """
-        trial_ids: list[str] = []
-        used_ids: set[str] = set()
-        pvalues: dict[str, float] = {}
+        # Internal correction keys live in a namespace disjoint from any
+        # user-facing trial_id; mapping back to verdicts is by position.
+        internal_keys = [f"__gate0_trial_{i}" for i in range(len(factors))]
+        raw_p_by_pos: list[Optional[float]] = []
         insufficient: list[Optional[str]] = []  # per-trial evidence reason
 
-        for i, (f, verdict) in enumerate(zip(factors, verdicts)):
-            trial_id = f.get("trial_id") or f"trial_{i}"
-            base_id = trial_id
-            suffix = 0
-            while trial_id in used_ids:
-                suffix += 1
-                trial_id = f"{base_id}#{suffix}"
-            used_ids.add(trial_id)
-            trial_ids.append(trial_id)
-
+        for f, _verdict in zip(factors, verdicts):
             n_obs = f.get("n_observations")
             ic_std = f.get("ic_std", 0.0)
             if n_obs is None or ic_std is None or ic_std <= 0:
@@ -369,6 +369,7 @@ class ValidationGate:
                     "missing IC p-value evidence "
                     "(n_observations or positive ic_std required)"
                 )
+                raw_p_by_pos.append(None)
                 continue
             if n_obs < self.MIN_RELIABLE_OBSERVATIONS:
                 insufficient.append(
@@ -376,35 +377,38 @@ class ValidationGate:
                     f"{self.MIN_RELIABLE_OBSERVATIONS}) — normal-approximation "
                     "p-value unreliable"
                 )
+                raw_p_by_pos.append(None)
                 continue
             p = _ic_two_sided_pvalue(
                 f.get("ic_mean", 0.0), ic_std, n_obs
             )
             if p is None:
                 insufficient.append("missing IC p-value evidence")
+                raw_p_by_pos.append(None)
                 continue
             insufficient.append(None)
-            pvalues[trial_id] = p
+            raw_p_by_pos.append(p)
 
         # The correction covers the whole submission batch by default, so
         # factors without computable p-values still tighten the bar for the
-        # ones that are tested.
+        # ones that are tested. Padding keys live in the same internal
+        # namespace and cannot collide with user data.
         effective_trials = max(len(factors), n_trials or 0)
-        pad_count = effective_trials - len(pvalues)
+        correction_input = {
+            key: p for key, p in zip(internal_keys, raw_p_by_pos) if p is not None
+        }
+        pad_count = effective_trials - len(correction_input)
         if pad_count > 0:
             # Pad with the most conservative p-values so the correction
             # accounts for unrecorded trials (variants tried and dropped).
-            pad = {f"_unrecorded_trial_{j}": 1.0 for j in range(pad_count)}
-            correction_input = {**pvalues, **pad}
-        else:
-            correction_input = pvalues
+            pad = {f"__gate0_pad_{j}": 1.0 for j in range(pad_count)}
+            correction_input = {**correction_input, **pad}
 
         corrected = multiple_testing_correction(
             correction_input, method=method, alpha=alpha
         )
 
         for i, verdict in enumerate(verdicts):
-            trial_id = trial_ids[i]
             reason = insufficient[i]
             if reason is not None:
                 verdict.gates["ic_significance_corrected"] = False
@@ -414,8 +418,9 @@ class ValidationGate:
                 verdict.passed = False
                 continue
 
-            adj_p = corrected["adjusted_pvalues"][trial_id]
-            sig = corrected["significant"][trial_id]
+            internal_key = internal_keys[i]
+            adj_p = corrected["adjusted_pvalues"][internal_key]
+            sig = corrected["significant"][internal_key]
             verdict.gates["ic_significance_corrected"] = bool(sig)
             if sig:
                 verdict.pass_reasons.append(
@@ -431,7 +436,7 @@ class ValidationGate:
                     )
             else:
                 verdict.fail_reasons.append(
-                    f"IC p={pvalues[trial_id]:.4f} no longer significant after "
+                    f"IC p={raw_p_by_pos[i]:.4f} no longer significant after "
                     f"{method} correction over {effective_trials} trials "
                     f"(adjusted p={adj_p:.4f})"
                 )

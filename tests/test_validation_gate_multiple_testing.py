@@ -185,9 +185,64 @@ def test_default_trials_cover_whole_batch_not_only_pvalued_factors():
         assert any("over 50 trials" in r for r in v.fail_reasons)
 
 
-def test_invalid_method_ignored():
+def test_unknown_correction_method_raises():
+    """A typo'd method name must fail loudly, not silently skip correction."""
     factors = [_factor("f0", ic_mean=0.03)]
     gate = ValidationGate()
-    verdicts = gate.batch_evaluate(list(factors), multiple_testing="holm")
+    with pytest.raises(ValueError, match="multiple_testing"):
+        gate.batch_evaluate(list(factors), multiple_testing="holm")
+    # Only None disables correction.
+    verdicts = gate.batch_evaluate(list(factors), multiple_testing=None)
     assert "ic_significance_corrected" not in verdicts[0].gates
     assert verdicts[0].passed
+
+
+def test_placeholder_id_cannot_override_real_trial():
+    """Regression: a caller trial_id equal to an internal padding key used to
+    overwrite a real p-value, shrinking the correction count.
+
+    3 simultaneous trials, raw p = 0.02 each. Bonferroni over the true batch
+    (m=3) gives adjusted p = 0.06 -> NOT significant. The old collision made
+    the correction run over only 2 entries: 0.02 x 2 = 0.04 -> wrongly
+    significant. The final verdict must be not-passed, and the adjusted
+    p-value must be 0.06, not 0.04.
+    """
+    t_p002 = 2.3263478740408408  # |z| with two-sided p = 0.02
+    ic_mean = t_p002 * 0.10 / math.sqrt(250)
+    raw_p = _ic_two_sided_pvalue(ic_mean, 0.10, 250)
+    assert abs(raw_p - 0.02) < 1e-6
+
+    factors = [
+        _factor("a", ic_mean=ic_mean, trial_id="_unrecorded_trial_0"),
+        _factor("b", ic_mean=ic_mean),
+    ]
+    gate = ValidationGate()
+    verdicts = gate.batch_evaluate(
+        list(factors), multiple_testing="bonferroni", n_trials=3
+    )
+    for verdict in verdicts:
+        assert verdict.passed is False
+        joined = " | ".join(verdict.fail_reasons)
+        assert "adjusted p=0.0600" in joined
+        assert "over 3 trials" in joined
+        assert "adjusted p=0.0400" not in joined
+
+
+def test_internal_namespace_trial_id_cannot_collide():
+    """Even a trial_id equal to an internal correction key cannot shrink the
+    correction count: 3 trials stay 3 trials."""
+    t_p002 = 2.3263478740408408
+    ic_mean = t_p002 * 0.10 / math.sqrt(250)
+    factors = [
+        _factor("a", ic_mean=ic_mean, trial_id="__gate0_pad_0"),
+        _factor("b", ic_mean=ic_mean, trial_id="__gate0_trial_1"),
+    ]
+    gate = ValidationGate()
+    verdicts = gate.batch_evaluate(
+        list(factors), multiple_testing="bonferroni", n_trials=3
+    )
+    for verdict in verdicts:
+        assert verdict.passed is False
+        joined = " | ".join(verdict.fail_reasons)
+        assert "adjusted p=0.0600" in joined
+        assert "adjusted p=0.0400" not in joined
