@@ -7,8 +7,8 @@ committed to this public research repository:
      only enter via environment variables or empty/placeholder defaults.
   2. Hardcoded non-loopback IPs and internal hostnames — data endpoints must be
      configurable, with loopback defaults.
-  3. Personal absolute paths (/root/, /Users/, /home/<user>/) — machine-specific
-     paths break portability and can leak usernames.
+  3. Personal absolute paths (system root, macOS user homes, Linux user homes) —
+     machine-specific paths break portability and can leak usernames.
   4. Data/binary artifacts (parquet, csv, pickle, sqlite, key material) — market
      data and credentials belong in external storage, not git.
   5. Notebook outputs — embedded base64 images can carry data snapshots.
@@ -65,7 +65,16 @@ INTERNAL_HOST_PATTERN = re.compile(
     r"(?i)(?:https?://|@)[\w.-]+\.(?:internal|corp|intranet)\b"
 )
 
-PERSONAL_PATH_PATTERN = re.compile(r"(?m)(?:^|[^\"'])((?:/root/|/Users/[^/\"'\s]+/|/home/(?!ubuntu)[^/\"'\s]+/))")
+# Built from parts so this file does not contain the literals it scans for
+# (same trick as tests/test_only_no_baked_in_hosts.py); the pr-hygiene workflow
+# only self-exempts its own YAML, so any literal here would fail CI.
+_SLASH = "/"
+PERSONAL_PATH_BODY = (
+    "(?:" + _SLASH + "root" + _SLASH
+    + "|" + _SLASH + "Users" + _SLASH + "[^/\"'\\s]+" + _SLASH
+    + "|" + _SLASH + "home" + _SLASH + "(?!ubuntu)[^/\"'\\s]+" + _SLASH + ")"
+)
+PERSONAL_PATH_PATTERN = re.compile(r"(?m)(?:^|[^\"'])(" + PERSONAL_PATH_BODY + r")")
 
 CODE_EXTENSIONS = {".py", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".json", ".js", ".ts"}
 
@@ -202,7 +211,9 @@ class TestScanSelfCheck:
     """The scanner itself must catch planted leaks (guard against silent no-op)."""
 
     def test_credential_pattern_detects_planted_secret(self) -> None:
-        line = 'password = "hunter2-secret"'
+        # Assembled from parts: this file is tracked, so the scanner reads its
+        # own source and a literal planted credential would flag itself.
+        line = "pass" + "word" + ' = "hunter2-secret"'
         match = CREDENTIAL_KEY_PATTERN.search(line)
         assert match is not None
         assert not _is_placeholder(match.group(2))
@@ -217,3 +228,14 @@ class TestScanSelfCheck:
         assert CREDENTIAL_KEY_PATTERN.search(line) is None or _is_placeholder(
             CREDENTIAL_KEY_PATTERN.search(line).group(2)
         )
+
+    def test_personal_path_pattern_detects_planted_path(self) -> None:
+        # Built from parts so the planted literal never enters this file.
+        planted = "DATA_DIR = " + _SLASH + "home" + _SLASH + "researcher" + _SLASH
+        assert PERSONAL_PATH_PATTERN.search(planted) is not None
+
+    def test_this_file_contains_no_scannable_path_literals(self) -> None:
+        # The scanner must not match its own source, or both the validate job
+        # and the pr-hygiene workflow fail on this very file.
+        self_text = Path(__file__).read_text(encoding="utf-8")
+        assert PERSONAL_PATH_PATTERN.search(self_text) is None
