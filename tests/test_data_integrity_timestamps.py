@@ -57,7 +57,7 @@ def test_missing_column_is_insufficient_evidence():
 
 
 def test_unparseable_timestamp_is_warning_and_excluded():
-    df = _good_timestamp_df()
+    df = _good_timestamp_df().astype({"visible_date": object})
     df.loc[0, "visible_date"] = "not-a-date"
     issues, evidence_ok = check_timestamp_alignment(df)
     assert evidence_ok is False
