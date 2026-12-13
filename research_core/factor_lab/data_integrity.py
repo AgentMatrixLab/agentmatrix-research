@@ -16,6 +16,10 @@ Three checks:
      other operators.
   3. Survivorship: delisted tickers must remain in the historical universe.
 
+Optionally (``timestamp_df``), the four-timestamp contract: every data
+source must declare publish/announcement/visible/available dates in
+non-decreasing order, so the point-in-time anchor itself is trustworthy.
+
 Every report carries a four-way status so reviewers can tell "verified
 clean" apart from "could not verify":
 
@@ -458,6 +462,157 @@ def check_survivorship(
     return issues
 
 
+# ── Four-timestamp contract (发布 / 公告 / 可见 / 可用) ──────────────────────
+# Every data source feeding a factor must declare four timestamps, in
+# non-decreasing order. The LAST one (available_date) is the only safe
+# point-in-time anchor: a factor row may use the source only from the date
+# the data was actually usable, not merely announced or visible.
+TIMESTAMP_ORDER: tuple[str, ...] = (
+    "publish_date",       # 发布：数据在源端生成/发布
+    "announcement_date",  # 公告：对外公告
+    "visible_date",       # 可见：终端用户可见
+    "available_date",     # 可用：可入模使用（最保守锚点）
+)
+TIMESTAMP_LABELS = {
+    "publish_date": "发布时间",
+    "announcement_date": "公告时间",
+    "visible_date": "可见时间",
+    "available_date": "可用时间",
+}
+
+
+def pit_anchor_column(df: pd.DataFrame) -> Optional[str]:
+    """Return the most conservative timestamp column present in ``df``.
+
+    Preference order: available_date > visible_date > announcement_date >
+    publish_date. Returns None when the frame carries none of the four.
+    """
+    if df is None:
+        return None
+    for col in reversed(TIMESTAMP_ORDER):
+        if col in df.columns:
+            return col
+    return None
+
+
+def check_timestamp_alignment(
+    timestamp_df: Optional[pd.DataFrame],
+    *,
+    publish_col: str = "publish_date",
+    announce_col: str = "announcement_date",
+    visible_col: str = "visible_date",
+    available_col: str = "available_date",
+) -> tuple[list[IntegrityIssue], bool]:
+    """Verify the four-timestamp contract on a data-source table.
+
+    ``timestamp_df``: one row per data source (or per source/security pair)
+    carrying any subset of the four timestamp columns. Checks:
+
+    1. All four columns must be present; missing ones are reported as a
+       warning and make the evidence insufficient (a source that cannot
+       state when its data becomes usable cannot be PIT-verified).
+    2. Every present timestamp must parse as a date; unparseable values
+       are a warning and those rows are excluded from ordering checks.
+    3. Timestamps must be non-decreasing along
+       publish → announcement → visible → available. Any inversion is a
+       BLOCKER: it means one of the declared dates cannot be trusted as a
+       point-in-time anchor.
+
+    Returns ``(issues, evidence_ok)`` following the same convention as
+    :func:`check_point_in_time`.
+    """
+    issues: list[IntegrityIssue] = []
+    cols = {
+        "publish": publish_col,
+        "announce": announce_col,
+        "visible": visible_col,
+        "available": available_col,
+    }
+    if timestamp_df is None or timestamp_df.empty:
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMPS_EVIDENCE_MISSING",
+                severity="warning",
+                message="缺少数据源四时点表，无法核对发布/公告/可见/可用对齐（证据不足）",
+                details={"expected_columns": list(cols.values())},
+            )
+        )
+        return issues, False
+
+    present = {role: col for role, col in cols.items() if col in timestamp_df.columns}
+    missing = [col for col in cols.values() if col not in present.values()]
+    evidence_ok = True
+    if missing:
+        evidence_ok = False
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMPS_INCOMPLETE",
+                severity="warning",
+                message=(
+                    f"四时点表缺少 {len(missing)} 列："
+                    + "、".join(TIMESTAMP_LABELS.get(c, c) for c in missing)
+                    + "（证据不足）"
+                ),
+                details={"missing_columns": missing},
+            )
+        )
+    if not present:
+        return issues, evidence_ok
+
+    parsed = pd.DataFrame(index=timestamp_df.index)
+    for col in present.values():
+        parsed[col] = pd.to_datetime(timestamp_df[col], errors="coerce")
+
+    unparseable = parsed.isna().any(axis=1)
+    if unparseable.any():
+        evidence_ok = False
+        bad_cols = [
+            col
+            for col in parsed.columns
+            if parsed[col].isna().any()
+        ]
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMPS_UNPARSEABLE",
+                severity="warning",
+                message=(
+                    f"{int(unparseable.sum())} 行时点值缺失或无法解析，"
+                    "这些行不参与时点对齐核对（证据不足）"
+                ),
+                details={
+                    "n_bad_rows": int(unparseable.sum()),
+                    "columns_with_bad_values": bad_cols,
+                },
+            )
+        )
+
+    valid = parsed[~unparseable]
+    ordered_cols = [cols[role] for role in ("publish", "announce", "visible", "available") if role in present]
+    for earlier, later in zip(ordered_cols, ordered_cols[1:]):
+        inverted = valid[valid[earlier] > valid[later]]
+        if inverted.empty:
+            continue
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_ORDER_VIOLATION",
+                severity="blocker",
+                message=(
+                    f"{len(inverted)} 行时点顺序颠倒："
+                    f"{TIMESTAMP_LABELS.get(earlier, earlier)} 晚于 "
+                    f"{TIMESTAMP_LABELS.get(later, later)}，"
+                    "时点锚点不可信"
+                ),
+                details={
+                    "earlier_column": earlier,
+                    "later_column": later,
+                    "n_rows": int(len(inverted)),
+                    "first_rows": inverted.head(5).to_dict(orient="records"),
+                },
+            )
+        )
+    return issues, evidence_ok
+
+
 def run_integrity_checks(
     factor_name: str,
     *,
@@ -467,13 +622,14 @@ def run_integrity_checks(
     universe_codes: Optional[set[str]] = None,
     delisted_codes: Optional[set[str]] = None,
     version_col: Optional[str] = None,
+    timestamp_df: Optional[pd.DataFrame] = None,
 ) -> IntegrityReport:
     """Run all applicable integrity checks and return a single report.
 
     The report ``status`` distinguishes four outcomes:
 
-    - ``fail``: any blocker was found (look-ahead, PIT violation or
-      survivorship gap).
+    - ``fail``: any blocker was found (look-ahead, PIT violation,
+      survivorship gap or four-timestamp inversion).
     - ``insufficient_evidence``: a check was requested but its evidence is
       missing — e.g. factor rows were given without any announcement data,
       or no factor row could be matched to an announcement.
@@ -497,6 +653,13 @@ def run_integrity_checks(
         )
         issues.extend(pit_issues)
         if not pit_evidence_ok:
+            evidence_sufficient = False
+
+    if timestamp_df is not None:
+        checks_requested += 1
+        ts_issues, ts_evidence_ok = check_timestamp_alignment(timestamp_df)
+        issues.extend(ts_issues)
+        if not ts_evidence_ok:
             evidence_sufficient = False
 
     if universe_codes is not None or delisted_codes is not None:
