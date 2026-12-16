@@ -179,3 +179,106 @@ def test_to_dict_roundtrip():
     assert payload["status"] == STATUS_PASS
     assert payload["as_of_date"] == "2026-06-30"
     assert payload["symbols"] == ["000001.SZ"]
+
+
+# ── Round 6: no borrowing listing state from another date ───────────────────
+
+def _status_a():
+    return pd.DataFrame({
+        "symbol": ["A", "A"],
+        "trade_date": pd.to_datetime(["2024-01-01", "2024-02-01"]),
+        "is_listed": [1, 0],
+    })
+
+
+def _panel_a():
+    return pd.DataFrame({
+        "code": ["A", "A"],
+        "date": pd.to_datetime(["2024-01-15", "2024-01-20"]),
+        "px": [10.0, 11.0],
+    })
+
+
+def test_wrong_date_snapshot_rejected_without_status_table():
+    u_feb = resolve_universe_as_of(_status_a(), "2024-02-01")
+    with pytest.raises(ValueError, match="2024-02-01"):
+        filter_panel_as_of(_panel_a(), None, "2024-01-15", universe=u_feb)
+
+
+def test_wrong_date_snapshot_recomputed_with_status_table():
+    u_feb = resolve_universe_as_of(_status_a(), "2024-02-01")
+    p = filter_panel_as_of(_panel_a(), _status_a(), "2024-01-15", universe=u_feb)
+    assert len(p) == 1  # recomputed for Jan-15, A still listed
+
+
+def test_same_date_snapshot_matches_fresh_computation():
+    u = resolve_universe_as_of(_status_a(), "2024-01-15")
+    p1 = filter_panel_as_of(_panel_a(), _status_a(), "2024-01-15")
+    p2 = filter_panel_as_of(_panel_a(), None, "2024-01-15", universe=u)
+    assert p1.equals(p2)
+
+
+def _conflicting_rows():
+    return pd.DataFrame({
+        "symbol": ["A", "A"],
+        "trade_date": pd.to_datetime(["2024-01-10", "2024-01-10"]),
+        "is_listed": [1, 0],
+    })
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_same_day_rows_reported_both_orders(reverse):
+    rows = _conflicting_rows()
+    if reverse:
+        rows = rows.iloc[::-1].reset_index(drop=True)
+    u = resolve_universe_as_of(rows, "2024-01-15")
+    assert u.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert u.symbols == []
+    codes = [i.code for i in u.issues]
+    assert "AMBIGUOUS_STATUS_ROWS" in codes
+
+
+def test_identical_duplicate_rows_are_not_conflicts():
+    rows = pd.DataFrame({
+        "symbol": ["A", "A"],
+        "trade_date": pd.to_datetime(["2024-01-10", "2024-01-10"]),
+        "is_listed": [1, 1],
+    })
+    u = resolve_universe_as_of(rows, "2024-01-15")
+    assert u.status == STATUS_PASS
+    assert u.symbols == ["A"]
+    assert all(i.code != "AMBIGUOUS_STATUS_ROWS" for i in u.issues)
+
+
+def test_conflict_on_earlier_date_superseded_by_later_row():
+    rows = pd.DataFrame({
+        "symbol": ["A", "A", "A"],
+        "trade_date": pd.to_datetime(["2024-01-05", "2024-01-05", "2024-01-10"]),
+        "is_listed": [1, 0, 1],
+    })
+    u = resolve_universe_as_of(rows, "2024-01-15")
+    assert u.status == STATUS_PASS
+    assert u.symbols == ["A"]
+
+
+def test_nan_and_blank_symbols_never_members():
+    rows = pd.DataFrame({
+        "symbol": ["A", float("nan"), "  "],
+        "trade_date": pd.to_datetime(["2024-01-01"] * 3),
+        "is_listed": [1, 1, 1],
+    })
+    u = resolve_universe_as_of(rows, "2024-01-15")
+    assert u.symbols == ["A"]
+    assert any(i.code == "INVALID_SYMBOL_ROWS" for i in u.issues)
+
+
+def test_duplicate_index_with_distinct_keys_matches_reset_index():
+    dup = pd.DataFrame({
+        "symbol": ["A", "B"],
+        "trade_date": pd.to_datetime(["2024-01-01", "2024-01-01"]),
+        "is_listed": [1, 1],
+    }, index=[0, 0])
+    u = resolve_universe_as_of(dup, "2024-01-15")
+    u_ref = resolve_universe_as_of(dup.reset_index(drop=True), "2024-01-15")
+    assert u.status == STATUS_PASS
+    assert u.symbols == u_ref.symbols == ["A", "B"]

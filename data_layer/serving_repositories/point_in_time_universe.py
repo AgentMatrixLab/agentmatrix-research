@@ -162,7 +162,11 @@ def resolve_universe_as_of(
         )
 
     # PIT guard: future rows are never read, silently by contract.
-    visible = status_df.loc[dates.notna() & (dates <= as_of)].copy()
+    visible_mask = dates.notna() & (dates <= as_of)
+    visible = status_df.loc[visible_mask].copy()
+    # Positional dates aligned to `visible` (duplicate index labels must not
+    # misalign rows — use values, not label-based .loc).
+    visible_dates = dates[visible_mask].to_numpy()
     if visible.empty:
         issues.append(
             UniverseIssue(
@@ -179,7 +183,67 @@ def resolve_universe_as_of(
             status=STATUS_INSUFFICIENT_EVIDENCE, as_of_date=as_of, issues=issues
         )
 
-    visible["_pit_date"] = dates.loc[visible.index]
+    visible["_pit_date"] = visible_dates
+    # Blank, whitespace-only or missing symbols can never be members.
+    sym = visible[symbol_col]
+    valid_symbol = sym.notna() & sym.astype(str).str.strip().ne("")
+    dropped_symbols = int((~valid_symbol).sum())
+    if dropped_symbols:
+        issues.append(
+            UniverseIssue(
+                code="INVALID_SYMBOL_ROWS",
+                severity="warning",
+                message="Some status rows have empty or whitespace-only symbols and were ignored.",
+                details={"dropped_rows": dropped_symbols},
+            )
+        )
+    visible = visible.loc[valid_symbol]
+
+    # Same symbol + same day: identical duplicates collapse silently;
+    # contradictory rows on a symbol's LATEST visible date are an ambiguity
+    # that must be reported no matter what order the rows arrive in — the
+    # last row must not silently decide membership. Conflicts on earlier
+    # dates are superseded by later rows and do not block.
+    latest_date = visible.groupby(symbol_col, sort=False)["_pit_date"].transform("max")
+    at_latest = visible.loc[visible["_pit_date"] == latest_date]
+    ambiguous_keys: list[dict[str, Any]] = []
+    if not at_latest.empty:
+        grouped = at_latest.groupby([symbol_col, "_pit_date"], sort=False)
+        for (sym_val, pit_val), grp in grouped:
+            if len(grp) < 2:
+                continue
+            listed_vals = grp[listed_col].tolist()
+            interpreted = {_is_listed_value(v) for v in listed_vals}
+            if len(interpreted) > 1:
+                ambiguous_keys.append(
+                    {
+                        "symbol": str(sym_val),
+                        "trade_date": pd.Timestamp(pit_val).strftime("%Y-%m-%d"),
+                        "is_listed_values": listed_vals,
+                    }
+                )
+        if ambiguous_keys:
+            issues.append(
+                UniverseIssue(
+                    code="AMBIGUOUS_STATUS_ROWS",
+                    severity="warning",
+                    message=(
+                        "Same symbol has contradictory listing states on its "
+                        "latest visible date; membership cannot be decided."
+                    ),
+                    details={
+                        "n_conflicts": len(ambiguous_keys),
+                        "examples": ambiguous_keys[:5],
+                    },
+                )
+            )
+            return AsOfUniverse(
+                status=STATUS_INSUFFICIENT_EVIDENCE,
+                as_of_date=as_of,
+                symbols=[],
+                issues=issues,
+            )
+
     # Latest visible row per symbol decides membership; sort keeps the last
     # occurrence per symbol after drop_duplicates.
     latest = (
@@ -215,20 +279,45 @@ def filter_panel_as_of(
     the result is an EMPTY panel: no evidence, no rows.
 
     Pass a precomputed ``universe`` (from :func:`resolve_universe_as_of`) to
-    avoid resolving the same status table repeatedly.
+    avoid resolving the same status table repeatedly. A precomputed
+    universe may only be reused for the SAME query date: a snapshot built
+    for another date is either explicitly rejected (no status table
+    available to recompute from) or recomputed from ``status_df`` for the
+    requested date — never silently applied.
     """
     as_of = pd.Timestamp(as_of_date)
     if pd.isna(as_of):
         raise ValueError(f"as_of_date is not parseable: {as_of_date!r}")
     as_of = as_of.normalize()
 
-    resolved = universe if universe is not None else resolve_universe_as_of(
-        status_df,
-        as_of,
-        symbol_col=status_symbol_col,
-        date_col=status_date_col,
-        listed_col=status_listed_col,
-    )
+    resolved = universe
+    if resolved is not None and resolved.as_of_date is not None and resolved.as_of_date != as_of:
+        # Snapshot borrowed from another date: recompute when the original
+        # status table is available, otherwise refuse explicitly.
+        if status_df is not None:
+            resolved = resolve_universe_as_of(
+                status_df,
+                as_of,
+                symbol_col=status_symbol_col,
+                date_col=status_date_col,
+                listed_col=status_listed_col,
+            )
+        else:
+            raise ValueError(
+                f"universe snapshot was resolved for "
+                f"{resolved.as_of_date.strftime('%Y-%m-%d')}, not the "
+                f"requested {as_of.strftime('%Y-%m-%d')}; pass status_df to "
+                "recompute or a universe for the requested date — reusing a "
+                "wrong-date snapshot would silently mis-filter the panel."
+            )
+    if resolved is None:
+        resolved = resolve_universe_as_of(
+            status_df,
+            as_of,
+            symbol_col=status_symbol_col,
+            date_col=status_date_col,
+            listed_col=status_listed_col,
+        )
     if panel_df is None or panel_df.empty or not resolved.passed:
         return pd.DataFrame(columns=panel_df.columns if isinstance(panel_df, pd.DataFrame) else [])
 
