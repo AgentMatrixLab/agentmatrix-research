@@ -25,8 +25,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install pytest
-        run: python -m pip install --quiet pytest
+      - name: Install pytest and pyyaml
+        run: python -m pip install --quiet pytest pyyaml
 
       - name: Run leak hygiene scan
         # --noconftest: the shared conftest pulls in numpy/pandas; this static
