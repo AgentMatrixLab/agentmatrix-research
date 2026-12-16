@@ -79,14 +79,24 @@ PERSONAL_PATH_PATTERN = re.compile(r"(?m)(?:^|[^\"'])(" + PERSONAL_PATH_BODY + r
 CODE_EXTENSIONS = {".py", ".yaml", ".yml", ".toml", ".cfg", ".ini", ".json", ".js", ".ts"}
 
 
-def tracked_files() -> list[Path]:
-    """All git-tracked files as repo-relative Paths (test-time snapshot)."""
+def tracked_files(repo_root: Path | None = None) -> list[Path]:
+    """All git-tracked files as repo-relative Paths (test-time snapshot).
+
+    ``-z`` keeps real non-ASCII (e.g. Chinese) paths unquoted: the default
+    output escapes them into ``"\\346\\..."`` literals that point nowhere,
+    so those files would silently escape every scan.
+    """
     import subprocess
 
+    root = repo_root if repo_root is not None else REPO_ROOT
     result = subprocess.run(
-        ["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+        ["git", "ls-files", "-z"], cwd=root, capture_output=True, check=True
     )
-    return [REPO_ROOT / line for line in result.stdout.splitlines() if line.strip()]
+    return [
+        root / line
+        for line in result.stdout.decode("utf-8").split("\0")
+        if line.strip()
+    ]
 
 
 def _is_placeholder(value: str) -> bool:
@@ -191,6 +201,28 @@ class TestNoDataArtifacts:
 class TestNoNotebookOutputs:
     """Leak list item 5: notebooks must be output-free before committing."""
 
+    @staticmethod
+    def _cell_has_output_content(output: dict) -> bool:
+        """True when an output carries ANY content: text, error or rich media."""
+        if not isinstance(output, dict):
+            return False
+        # Rich media / execute_result / display_data payloads.
+        data = output.get("data")
+        if isinstance(data, dict) and data:
+            return True
+        # Stream text: str or list of lines.
+        text = output.get("text")
+        if (isinstance(text, str) and text.strip()) or (
+            isinstance(text, list) and any(str(t).strip() for t in text)
+        ):
+            return True
+        # Error outputs carry a traceback even when text/data are absent.
+        if output.get("output_type") == "error" and (
+            output.get("traceback") or output.get("evalue")
+        ):
+            return True
+        return False
+
     def test_notebooks_have_no_embedded_outputs(self) -> None:
         notebooks = [f for f in tracked_files() if f.suffix == ".ipynb" and f.is_file()]
         offenders: list[str] = []
@@ -201,7 +233,7 @@ class TestNoNotebookOutputs:
                 continue
             for cell in nb.get("cells", []):
                 outputs = cell.get("outputs", [])
-                if any("data" in o and o["data"] for o in outputs):
+                if any(self._cell_has_output_content(o) for o in outputs):
                     offenders.append(str(nb_path.relative_to(REPO_ROOT)))
                     break
         assert not offenders, "Notebooks with embedded outputs:\n" + "\n".join(offenders)
@@ -239,3 +271,95 @@ class TestScanSelfCheck:
         # and the pr-hygiene workflow fail on this very file.
         self_text = Path(__file__).read_text(encoding="utf-8")
         assert PERSONAL_PATH_PATTERN.search(self_text) is None
+
+
+class TestNonAsciiPathEnumeration:
+    """Chinese paths must be enumerated as real paths and actually readable."""
+
+    def test_temp_repo_chinese_paths_enumerated_and_readable(self, tmp_path: Path) -> None:
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", "."], cwd=tmp_path, check=True)
+        subprocess.run(
+            ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit",
+             "--allow-empty", "-qm", "init"],
+            cwd=tmp_path, check=True,
+        )
+        # Assembled from parts so this file does not contain the literal
+        # it scans for (same trick as TestScanSelfCheck).
+        key_name = "API_" + "KEY"
+        secret_line = f"{key_name} = 'fixture-value-not-a-real-secret'"
+        chinese_dir = tmp_path / "数据目录"
+        chinese_dir.mkdir()
+        chinese_file = chinese_dir / "中文文件名.py"
+        chinese_file.write_text(secret_line, encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+
+        files = tracked_files(repo_root=tmp_path)
+        names = [f.relative_to(tmp_path).as_posix() for f in files]
+        assert "数据目录/中文文件名.py" in names, names
+        # The enumerated path must point at a real, readable file.
+        target = tmp_path / "数据目录" / "中文文件名.py"
+        assert target.is_file()
+        assert secret_line in target.read_text(encoding="utf-8")
+
+    def test_default_ls_files_would_escaped_chinese_paths(self, tmp_path: Path) -> None:
+        # Documents WHY -z matters: default quoting turns the path into an
+        # escaped literal that exists nowhere on disk.
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", "."], cwd=tmp_path, check=True)
+        chinese_dir = tmp_path / "数据"
+        chinese_dir.mkdir()
+        (chinese_dir / "文件.py").write_text("x = 1", encoding="utf-8")
+        subprocess.run(["git", "add", "-A"], cwd=tmp_path, check=True)
+        default_out = subprocess.run(
+            ["git", "ls-files"], cwd=tmp_path, capture_output=True, text=True, check=True
+        ).stdout
+        assert "数据" not in default_out  # escaped by default
+        assert "\\346" in default_out
+
+
+class TestNotebookOutputVariants:
+    """Text, error and rich-media outputs are all reported; clean notebooks pass."""
+
+    @staticmethod
+    def _checker():
+        return TestNoNotebookOutputs._cell_has_output_content
+
+    def test_text_output_flagged(self) -> None:
+        out = {"output_type": "stream", "text": ["price snapshot rows..."]}
+        assert self._checker()(out) is True
+
+    def test_error_output_flagged(self) -> None:
+        out = {"output_type": "error", "ename": "ValueError", "evalue": "x", "traceback": ["boom"]}
+        assert self._checker()(out) is True
+
+    def test_rich_media_output_flagged(self) -> None:
+        out = {"output_type": "display_data", "data": {"image/png": "base64=="}}
+        assert self._checker()(out) is True
+
+    def test_empty_outputs_pass(self) -> None:
+        assert self._checker()({"output_type": "stream", "text": []}) is False
+        assert self._checker()({"output_type": "execute_result", "data": {}}) is False
+        assert self._checker()({}) is False
+
+
+class TestLightweightWorkflowCoversAllPaths:
+    """The leak scan workflow must not filter by changed paths."""
+
+    def test_pr_leak_scan_workflow_has_no_path_filter(self) -> None:
+        import yaml
+
+        wf_path = REPO_ROOT / ".github" / "workflows" / "pr-leak-scan.yml"
+        assert wf_path.is_file(), "pr-leak-scan.yml workflow missing"
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        trigger = wf.get(True, wf.get("on", {}))  # YAML 1.1 parses bare `on` as True
+        assert "pull_request" in trigger
+        pr_trigger = trigger["pull_request"]
+        assert not (isinstance(pr_trigger, dict) and pr_trigger.get("paths")), (
+            "PR Leak Scan must run on every PR, not only selected paths"
+        )
+        steps = wf["jobs"]["leak-scan"]["steps"]
+        run_commands = " ".join(s.get("run", "") for s in steps if isinstance(s, dict))
+        assert "tests/test_repo_leak_hygiene.py" in run_commands
