@@ -256,12 +256,65 @@ def check_deflated_sharpe(
             details={},
         )
 
+    # Unified input validation BEFORE any comparison, conversion or
+    # formatting: wrong types or non-finite values yield an explainable
+    # insufficient_evidence verdict instead of a TypeError crash (e.g.
+    # comparing a string sr_variance against 0). Unrelated internal
+    # exceptions are not swallowed — only ValueError from these
+    # validators is turned into evidence issues.
+    invalid: list[str] = []
+    try:
+        _ensure_finite(sr, "sr")
+    except ValueError as exc:
+        invalid.append(str(exc))
+    if n is not None:
+        try:
+            _ensure_count(n, "n", 2)
+        except ValueError as exc:
+            invalid.append(str(exc))
+    if n_trials is not None:
+        try:
+            _ensure_count(n_trials, "n_trials", 1)
+        except ValueError as exc:
+            invalid.append(str(exc))
+    if sr_variance is not None:
+        try:
+            var_val = _ensure_finite(sr_variance, "sr_variance")
+            if var_val < 0:
+                invalid.append(f"sr_variance must be >= 0, got {sr_variance!r}")
+        except ValueError as exc:
+            invalid.append(str(exc))
+    if sr_benchmark is not None:
+        try:
+            _ensure_finite(sr_benchmark, "sr_benchmark")
+        except ValueError as exc:
+            invalid.append(str(exc))
+    try:
+        _ensure_finite(skew, "skew")
+        _ensure_finite(kurtosis, "kurtosis")
+    except ValueError as exc:
+        invalid.append(str(exc))
+    if periods_per_year is not None:
+        try:
+            ppy_val = _ensure_finite(periods_per_year, "periods_per_year")
+            if ppy_val <= 0:
+                invalid.append(f"periods_per_year must be > 0, got {ppy_val}")
+        except ValueError as exc:
+            invalid.append(str(exc))
+    if invalid:
+        return DSRVerdict(
+            status=STATUS_INSUFFICIENT_EVIDENCE,
+            passed=False,
+            issues=invalid,
+            details={"sr": sr},
+        )
+
     missing: list[str] = []
     if n is None:
         missing.append("n (number of return observations, >= 2)")
     if n_trials is None:
         missing.append("n_trials (number of independent trials, >= 1)")
-    if sr_benchmark is None and (sr_variance is None or sr_variance < 0):
+    if sr_benchmark is None and sr_variance is None:
         missing.append("sr_variance (across-trial SR variance) or sr_benchmark")
     if missing:
         return DSRVerdict(

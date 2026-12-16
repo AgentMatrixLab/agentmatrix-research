@@ -257,3 +257,68 @@ def test_distinct_verdicts_preserved():
     )
     assert v.status == STATUS_PASS
     assert v.passed
+
+
+# ── Round 7: unified invalid-input validation before comparison ─────────────
+
+def test_non_numeric_variance_is_insufficient_not_crash():
+    # Pre-fix: TypeError ('<' not supported between 'str' and 'int') at the
+    # missing-inputs comparison. Post-fix: explainable insufficient_evidence.
+    v = check_deflated_sharpe(sr=1, n=252, n_trials=1, sr_variance="unknown")
+    assert v.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert not v.passed
+    assert any("sr_variance" in issue for issue in v.issues)
+
+
+def test_negative_variance_is_insufficient_with_reason():
+    v = check_deflated_sharpe(sr=1, n=252, n_trials=1, sr_variance=-0.1)
+    assert v.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert any("sr_variance must be >= 0" in issue for issue in v.issues)
+    # Negative variance with an explicit benchmark is also rejected.
+    v = check_deflated_sharpe(sr=1, n=252, n_trials=1, sr_variance=-0.1, sr_benchmark=0.0)
+    assert v.status == STATUS_INSUFFICIENT_EVIDENCE
+
+
+def test_missing_variance_and_benchmark_is_insufficient():
+    v = check_deflated_sharpe(sr=1, n=252, n_trials=1)
+    assert v.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert any("sr_variance" in issue and "sr_benchmark" in issue for issue in v.issues)
+
+
+def test_legal_variance_and_zero_benchmark_still_pass_path():
+    v = check_deflated_sharpe(sr=1, n=252, n_trials=1, sr_variance=0.01)
+    assert v.status == STATUS_PASS
+    v = check_deflated_sharpe(sr=1, n=252, n_trials=1, sr_benchmark=0.0)
+    assert v.status == STATUS_PASS
+
+
+def test_invalid_statistics_never_pass_or_crash():
+    bad_cases = [
+        dict(sr="oops", n=252, n_trials=1, sr_variance=0.01),
+        dict(sr=float("inf"), n=252, n_trials=1, sr_variance=0.01),
+        dict(sr=float("nan"), n=252, n_trials=1, sr_variance=0.01),
+        dict(sr=1, n=252.5, n_trials=1, sr_variance=0.01),
+        dict(sr=1, n=252, n_trials=0, sr_variance=0.01),
+        dict(sr=1, n=252, n_trials=1, sr_variance=0.01, skew="x"),
+        dict(sr=1, n=252, n_trials=1, sr_variance=0.01, kurtosis=float("nan")),
+        dict(sr=1, n=252, n_trials=1, sr_variance=0.01, periods_per_year=0),
+        dict(sr=1, n=252, n_trials=1, sr_variance=0.01, sr_benchmark="zero"),
+    ]
+    for kwargs in bad_cases:
+        v = check_deflated_sharpe(**kwargs)
+        assert v.status == STATUS_INSUFFICIENT_EVIDENCE, kwargs
+        assert not v.passed, kwargs
+        assert v.issues, kwargs
+
+
+def test_distinct_verdicts_still_distinguishable():
+    # not requested
+    assert check_deflated_sharpe().status == STATUS_NOT_APPLICABLE
+    # insufficient (missing inputs)
+    assert check_deflated_sharpe(sr=0.1).status == STATUS_INSUFFICIENT_EVIDENCE
+    # not significant (fail)
+    v = check_deflated_sharpe(sr=0.01, n=252, n_trials=1, sr_benchmark=0.0)
+    assert v.status == STATUS_FAIL and not v.passed
+    # pass
+    v = check_deflated_sharpe(sr=0.2, n=252, n_trials=1, sr_benchmark=0.0)
+    assert v.status == STATUS_PASS and v.passed
