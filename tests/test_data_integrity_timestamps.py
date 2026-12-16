@@ -120,16 +120,17 @@ from research_core.factor_lab.data_integrity import (  # noqa: E402
 )
 
 
-def _ts_one_source() -> pd.DataFrame:
-    return pd.DataFrame(
-        {
-            "source": ["kline_1d"],
-            "publish_date": pd.to_datetime(["2024-01-01"]),
-            "announcement_date": pd.to_datetime(["2024-01-02"]),
-            "visible_date": pd.to_datetime(["2024-01-03"]),
-            "available_date": pd.to_datetime(["2024-01-08"]),
-        }
-    )
+def _ts_one_source(version=None) -> pd.DataFrame:
+    d = {
+        "source": ["kline_1d"],
+        "publish_date": pd.to_datetime(["2024-01-01"]),
+        "announcement_date": pd.to_datetime(["2024-01-02"]),
+        "visible_date": pd.to_datetime(["2024-01-03"]),
+        "available_date": pd.to_datetime(["2024-01-08"]),
+    }
+    if version is not None:
+        d["announcement_version"] = [version]
+    return pd.DataFrame(d)
 
 
 def _factor_rows(as_of, source="kline_1d"):
@@ -270,3 +271,238 @@ def test_old_path_unchanged_without_timestamp_df():
         ),
     )
     assert report.status == STATUS_PASS
+
+
+# ── Round 7: evidence boundaries in the composite entry ─────────────────────
+
+from research_core.factor_lab.data_integrity import (  # noqa: E402
+    check_factor_timestamp_alignment,
+)
+
+
+def _ann_v2() -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "code": ["000001"],
+            "announcement_version": ["v2"],
+            "announcement_date": pd.to_datetime(["2024-01-02"]),
+        }
+    )
+
+
+def _factor_rows_version(as_of, version=None):
+    d = {
+        "code": ["000001"],
+        "source": ["kline_1d"],
+        "as_of_date": pd.to_datetime([as_of]),
+    }
+    if version is not None:
+        d["announcement_version"] = [version]
+    return pd.DataFrame(d)
+
+
+# Item 1: a missing required column must not crash the composite entry.
+def test_missing_available_date_column_is_structured_insufficient():
+    ts = _ts_one_source().drop(columns=["available_date"])
+    report = run_integrity_checks("f", factor_df=_factor_rows("2024-01-08"), timestamp_df=ts)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    issue = next(i for i in report.issues if i.code == "TIMESTAMP_COLUMN_MISSING")
+    assert issue.severity == "warning"
+    assert issue.details["missing_columns"] == [{"side": "timestamp", "column": "available_date"}]
+
+
+def test_missing_as_of_date_column_is_structured_insufficient():
+    factor_df = _factor_rows("2024-01-08").drop(columns=["as_of_date"])
+    report = run_integrity_checks("f", factor_df=factor_df, timestamp_df=_ts_one_source())
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    issue = next(i for i in report.issues if i.code == "TIMESTAMP_COLUMN_MISSING")
+    assert issue.details["missing_columns"] == [{"side": "factor", "column": "as_of_date"}]
+
+
+def test_missing_column_with_pit_violation_still_fails():
+    ts = _ts_one_source().drop(columns=["available_date"])
+    bad = pd.DataFrame(
+        {
+            "code": ["000001"],
+            "announcement_date": pd.to_datetime(["2024-01-02"]),
+        }
+    )
+    factor_df = pd.DataFrame(
+        {
+            "code": ["000001"],
+            "as_of_date": pd.to_datetime(["2024-01-08"]),
+            # Look-ahead: factor references a future announcement.
+            "factor_value": [1.0],
+        }
+    )
+    report = run_integrity_checks(
+        "f",
+        expression="Ref($close, -1)",
+        factor_df=factor_df,
+        announcement_df=bad,
+        timestamp_df=ts,
+    )
+    assert report.status == STATUS_FAIL
+    codes = {i.code for i in report.issues}
+    assert "TIMESTAMP_COLUMN_MISSING" in codes
+
+
+# Item 2: a declared version the evidence table cannot prove is missing evidence.
+def test_declared_version_without_evidence_identity_is_insufficient():
+    report = run_integrity_checks(
+        "f",
+        factor_df=_factor_rows_version("2024-01-08", version="v2"),
+        announcement_df=_ann_v2(),
+        timestamp_df=_ts_one_source(),
+    )
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    issue = next(i for i in report.issues if i.code == "TIMESTAMP_IDENTITY_UNPROVABLE")
+    assert issue.severity == "warning"
+    assert "announcement_version" in issue.details["declared_keys"]
+
+
+def test_matching_version_evidence_is_verifiable():
+    report = run_integrity_checks(
+        "f",
+        factor_df=_factor_rows_version("2024-01-08", version="v2"),
+        announcement_df=_ann_v2(),
+        timestamp_df=_ts_one_source(version="v2"),
+    )
+    assert report.status == STATUS_PASS
+
+
+def test_version_mismatch_and_empty_value_stay_insufficient():
+    for bad_version in ["v1", ""]:
+        report = run_integrity_checks(
+            "f",
+            factor_df=_factor_rows_version("2024-01-08", version="v2"),
+            announcement_df=_ann_v2(),
+            timestamp_df=_ts_one_source(version=bad_version),
+        )
+        assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+        assert any(
+            i.code in ("TIMESTAMP_LINKAGE_MISSING", "TIMESTAMP_IDENTITY_UNPROVABLE")
+            for i in report.issues
+        )
+
+
+def test_multiple_versions_without_declaration_stay_ambiguous():
+    ts = pd.concat(
+        [_ts_one_source(version="v1"), _ts_one_source(version="v2")], ignore_index=True
+    )
+    report = run_integrity_checks(
+        "f",
+        factor_df=_factor_rows_version("2024-01-08"),
+        announcement_df=pd.DataFrame(
+            {"code": ["000001"], "announcement_date": pd.to_datetime(["2024-01-02"])}
+        ),
+        timestamp_df=ts,
+    )
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert any(i.code == "TIMESTAMP_LINKAGE_AMBIGUOUS" for i in report.issues)
+
+
+def test_no_version_declared_on_either_side_keeps_legal_path():
+    report = run_integrity_checks(
+        "f",
+        factor_df=_factor_rows_version("2024-01-08"),
+        announcement_df=pd.DataFrame(
+            {"code": ["000001"], "announcement_date": pd.to_datetime(["2024-01-02"])}
+        ),
+        timestamp_df=_ts_one_source(),
+    )
+    assert report.status == STATUS_PASS
+
+
+def test_explicit_version_col_at_composite_entry_respects_constraint():
+    report = run_integrity_checks(
+        "f",
+        factor_df=_factor_rows_version("2024-01-08", version="v2"),
+        announcement_df=_ann_v2(),
+        version_col="announcement_version",
+        timestamp_df=_ts_one_source(),
+    )
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert any(i.code == "TIMESTAMP_IDENTITY_UNPROVABLE" for i in report.issues)
+
+
+# Item 3: every pair of known timestamps must respect the declared order.
+def test_non_adjacent_inversion_with_missing_announce_is_blocker():
+    ts = pd.DataFrame(
+        {
+            "source": ["kline_1d"],
+            "publish_date": pd.to_datetime(["2024-01-05"]),
+            "announcement_date": pd.to_datetime([pd.NaT]),
+            "visible_date": pd.to_datetime(["2024-01-03"]),
+            "available_date": pd.to_datetime(["2024-01-04"]),
+        }
+    )
+    report = run_integrity_checks("f", factor_df=_factor_rows("2024-01-04"), timestamp_df=ts)
+    assert report.status == STATUS_FAIL
+    codes = [(i.code, i.severity) for i in report.issues]
+    assert ("TIMESTAMPS_UNPARSEABLE", "warning") in codes
+    assert ("TIMESTAMP_ORDER_VIOLATION", "blocker") in codes
+    # The inversion between publish and visible must be reported even
+    # though announcement_date (the adjacent column) is missing.
+    pairs = {
+        (i.details["earlier_column"], i.details["later_column"])
+        for i in report.issues
+        if i.code == "TIMESTAMP_ORDER_VIOLATION"
+    }
+    assert ("publish_date", "visible_date") in pairs
+
+
+def test_legal_order_with_missing_announce_is_not_inversion():
+    ts = pd.DataFrame(
+        {
+            "source": ["kline_1d"],
+            "publish_date": pd.to_datetime(["2024-01-01"]),
+            "announcement_date": pd.to_datetime([pd.NaT]),
+            "visible_date": pd.to_datetime(["2024-01-03"]),
+            "available_date": pd.to_datetime(["2024-01-04"]),
+        }
+    )
+    report = run_integrity_checks("f", factor_df=_factor_rows("2024-01-04"), timestamp_df=ts)
+    assert report.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert not any(i.code == "TIMESTAMP_ORDER_VIOLATION" for i in report.issues)
+
+
+def test_missing_column_and_missing_value_same_ordering_principle():
+    # A missing column behaves like an all-missing value column: the
+    # remaining known pairs are still compared, no false inversion.
+    ts_no_col = _good_timestamp_df().drop(columns=["announcement_date"])
+    ts_no_val = _good_timestamp_df().copy()
+    ts_no_val.loc[:, "announcement_date"] = pd.NaT
+    r_col = run_integrity_checks("f", factor_df=_factor_rows("2024-01-08"), timestamp_df=ts_no_col)
+    r_val = run_integrity_checks("f", factor_df=_factor_rows("2024-01-08"), timestamp_df=ts_no_val)
+    assert r_col.status == r_val.status == STATUS_INSUFFICIENT_EVIDENCE
+    assert not any(i.code == "TIMESTAMP_ORDER_VIOLATION" for i in r_col.issues)
+    assert not any(i.code == "TIMESTAMP_ORDER_VIOLATION" for i in r_val.issues)
+
+
+def test_mixed_rows_and_swapped_order_keep_blockers():
+    ts = pd.DataFrame(
+        {
+            "source": ["kline_1d", "kline_ok"],
+            "publish_date": pd.to_datetime(["2024-01-05", "2024-01-01"]),
+            "announcement_date": pd.to_datetime([pd.NaT, "2024-01-02"]),
+            "visible_date": pd.to_datetime(["2024-01-03", "2024-01-03"]),
+            "available_date": pd.to_datetime(["2024-01-04", "2024-01-08"]),
+        }
+    )
+    factor_df = pd.DataFrame(
+        {
+            "code": ["000001", "000002"],
+            "source": ["kline_ok", "kline_1d"],
+            "as_of_date": pd.to_datetime(["2024-01-08", "2024-01-04"]),
+        }
+    )
+    r1 = run_integrity_checks("f", factor_df=factor_df, timestamp_df=ts)
+    r2 = run_integrity_checks(
+        "f",
+        factor_df=factor_df.iloc[::-1].reset_index(drop=True),
+        timestamp_df=ts.iloc[::-1].reset_index(drop=True),
+    )
+    assert r1.status == r2.status == STATUS_FAIL
+    assert {i.code for i in r1.issues} == {i.code for i in r2.issues}
+    assert any(i.code == "TIMESTAMP_ORDER_VIOLATION" for i in r1.issues)
