@@ -1,0 +1,34 @@
+name: PR Leak Scan
+
+# Lightweight leak-hygiene scan that runs on EVERY pull request,
+# regardless of which paths changed. The heavier pr-hygiene workflow
+# keeps its path filters; this one exists so a PR touching only data
+# directories or notebooks still gets the leak scan — those are exactly
+# the changes most likely to carry accidental private data.
+
+on:
+  pull_request: {}
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  leak-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pytest and pyyaml
+        run: python -m pip install --quiet pytest pyyaml
+
+      - name: Run leak hygiene scan
+        # --noconftest: the shared conftest pulls in numpy/pandas; this static
+        # scan is test-only and needs nothing but pytest itself.
+        run: python -m pytest -q --noconftest tests/test_repo_leak_hygiene.py
