@@ -322,3 +322,35 @@ def test_distinct_verdicts_still_distinguishable():
     # pass
     v = check_deflated_sharpe(sr=0.2, n=252, n_trials=1, sr_benchmark=0.0)
     assert v.status == STATUS_PASS and v.passed
+
+
+# ── Round 8: the validated SR type must flow through to the result ──────────
+
+def test_numeric_string_sr_matches_numeric_counterpart():
+    # Contract: numeric strings are accepted, and the VALIDATED float is
+    # used in calculation, reports and details — a string SR behaves
+    # exactly like its numeric counterpart on both paths.
+    for numeric, text in ((0, "0"), (1, "1")):
+        v_num = check_deflated_sharpe(sr=numeric, n=252, n_trials=1, sr_variance=0)
+        v_str = check_deflated_sharpe(sr=text, n=252, n_trials=1, sr_variance=0)
+        assert v_str.status == v_num.status
+        assert v_str.passed == v_num.passed
+        assert v_str.issues == v_num.issues
+        assert v_str.details["sr"] == v_num.details["sr"]
+        assert isinstance(v_str.details["sr"], float)
+
+
+def test_numeric_string_sr_fail_path_reports_without_crash():
+    # The failing string path must produce the same explainable failure
+    # reason as the numeric one (previously a ValueError on formatting).
+    v = check_deflated_sharpe(sr="0", n=252, n_trials=1, sr_variance=0)
+    assert v.status == STATUS_FAIL and not v.passed
+    assert v.issues and "not significant" in v.issues[0]
+
+
+def test_non_numeric_and_non_finite_sr_stay_insufficient():
+    for bad in ("oops", None if False else float("inf"), float("nan")):
+        v = check_deflated_sharpe(sr=bad, n=252, n_trials=1, sr_variance=0)
+        assert v.status == STATUS_INSUFFICIENT_EVIDENCE, bad
+        assert not v.passed
+        assert v.issues

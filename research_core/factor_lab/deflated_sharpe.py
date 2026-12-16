@@ -264,9 +264,10 @@ def check_deflated_sharpe(
     # validators is turned into evidence issues.
     invalid: list[str] = []
     try:
-        _ensure_finite(sr, "sr")
+        sr_val = _ensure_finite(sr, "sr")
     except ValueError as exc:
         invalid.append(str(exc))
+        sr_val = None
     if n is not None:
         try:
             _ensure_count(n, "n", 2)
@@ -286,7 +287,7 @@ def check_deflated_sharpe(
             invalid.append(str(exc))
     if sr_benchmark is not None:
         try:
-            _ensure_finite(sr_benchmark, "sr_benchmark")
+            sr_benchmark = _ensure_finite(sr_benchmark, "sr_benchmark")
         except ValueError as exc:
             invalid.append(str(exc))
     try:
@@ -308,6 +309,13 @@ def check_deflated_sharpe(
             issues=invalid,
             details={"sr": sr},
         )
+
+    # Consistent contract: numeric strings are accepted, and the VALIDATED
+    # float is used everywhere downstream — calculation, success/failure
+    # reports and ``details`` — so a string SR can never reach the
+    # failure-message formatting (``SR={sr:.4f}``) or the results dict in
+    # raw form.
+    sr = sr_val
 
     missing: list[str] = []
     if n is None:
