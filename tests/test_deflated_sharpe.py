@@ -152,3 +152,108 @@ def test_gate_to_dict_roundtrip():
     d = v.to_dict()
     assert d["status"] == STATUS_PASS
     assert d["details"]["n_trials"] == 2
+
+
+# ── Round 6: explicit units + strict input validation ───────────────────────
+
+import math  # noqa: E402
+
+
+def test_annualized_sr_with_periods_per_year_matches_daily_reference():
+    # 252 daily obs, zero benchmark, single trial, skew 0, Pearson kurt 3.
+    # Annualized SR 1.0 == daily SR 1/sqrt(252); DSR ≈ 0.84062388 → fail.
+    v = check_deflated_sharpe(
+        sr=1.0, n=252, n_trials=1, skew=0.0, kurtosis=3.0,
+        sr_benchmark=0.0, periods_per_year=252,
+    )
+    assert abs(v.details["dsr"] - 0.84062388) < 1e-7
+    assert v.status == STATUS_FAIL
+    assert not v.passed
+
+
+def test_periods_per_year_conversion_matches_manual_daily_input():
+    daily = 1.0 / math.sqrt(252)
+    v_annual = check_deflated_sharpe(
+        sr=1.0, n=252, n_trials=1, skew=0.0, kurtosis=3.0,
+        sr_benchmark=0.0, periods_per_year=252,
+    )
+    v_daily = check_deflated_sharpe(
+        sr=daily, n=252, n_trials=1, skew=0.0, kurtosis=3.0, sr_benchmark=0.0,
+    )
+    assert abs(v_annual.details["dsr"] - v_daily.details["dsr"]) < 1e-12
+
+
+def test_alpha_out_of_range_is_insufficient_evidence():
+    for alpha in (0.0, 1.0, 1.5, -0.1):
+        v = check_deflated_sharpe(
+            sr=0.1, n=252, n_trials=1, sr_benchmark=0.0, alpha=alpha,
+        )
+        assert v.status == STATUS_INSUFFICIENT_EVIDENCE
+        assert not v.passed
+        assert "alpha" in v.issues[0]
+
+
+def test_non_integer_counts_rejected_without_truncation():
+    for kwargs in ({"n": 60.5}, {"n": float("inf")}, {"n": float("nan")}, {"n": 1}):
+        v = check_deflated_sharpe(
+            sr=0.1, n_trials=1, sr_benchmark=0.0, **kwargs,
+        )
+        assert v.status == STATUS_INSUFFICIENT_EVIDENCE
+        assert not v.passed
+    for kwargs in ({"n_trials": 0}, {"n_trials": 2.5}, {"n_trials": -1}):
+        v = check_deflated_sharpe(
+            sr=0.1, n=252, sr_benchmark=0.0, **kwargs,
+        )
+        assert v.status == STATUS_INSUFFICIENT_EVIDENCE
+        assert not v.passed
+
+
+def test_non_finite_statistics_rejected():
+    def run(**kwargs):
+        base = {"sr": 0.1, "n": 252, "n_trials": 1, "sr_benchmark": 0.0}
+        base.update(kwargs)
+        return check_deflated_sharpe(**base)
+
+    cases = [
+        {"sr": float("nan")},
+        {"sr": float("inf")},
+        {"sr": float("-inf")},
+        {"skew": float("nan")},
+        {"kurtosis": float("inf")},
+        {"sr_benchmark": float("nan")},
+        {"sr_variance": float("nan"), "sr_benchmark": None},
+        {"sr_variance": -0.1, "sr_benchmark": None},
+    ]
+    for kwargs in cases:
+        v = run(**kwargs)
+        assert v.status == STATUS_INSUFFICIENT_EVIDENCE, kwargs
+        assert not v.passed
+
+
+def test_deflated_sharpe_ratio_raises_on_invalid_inputs():
+    with pytest.raises(ValueError):
+        deflated_sharpe_ratio(0.1, 60.5, 1, sr_benchmark=0.0)
+    with pytest.raises(ValueError):
+        deflated_sharpe_ratio(float("nan"), 252, 1, sr_benchmark=0.0)
+    with pytest.raises(ValueError):
+        deflated_sharpe_ratio(0.1, 252, 1, sr_benchmark=0.0, periods_per_year=0)
+
+
+def test_distinct_verdicts_preserved():
+    # not_applicable: nothing requested.
+    assert check_deflated_sharpe().status == STATUS_NOT_APPLICABLE
+    # insufficient_evidence: SR present, inputs missing.
+    v = check_deflated_sharpe(sr=0.1)
+    assert v.status == STATUS_INSUFFICIENT_EVIDENCE
+    # fail: valid inputs, genuinely not significant.
+    v = check_deflated_sharpe(
+        sr=0.01, n=252, n_trials=1, skew=0.0, kurtosis=3.0, sr_benchmark=0.0,
+    )
+    assert v.status == STATUS_FAIL
+    assert not v.passed
+    # pass: valid inputs, clearly significant.
+    v = check_deflated_sharpe(
+        sr=0.2, n=252, n_trials=1, skew=0.0, kurtosis=3.0, sr_benchmark=0.0,
+    )
+    assert v.status == STATUS_PASS
+    assert v.passed

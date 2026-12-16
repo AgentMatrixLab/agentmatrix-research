@@ -65,28 +65,61 @@ def test_count_since_filters_by_timestamp(tmp_path):
 
 
 def test_effective_trials_without_registry_is_batch_size():
-    assert effective_trials(7) == 7
-    assert effective_trials(0) == 0
+    assert effective_trials(batch_size=7) == 7
+    assert effective_trials(batch_size=0) == 0
 
 
-def test_effective_trials_counts_registered_plus_unregistered(tmp_path):
+def test_effective_trials_union_of_history_and_batch(tmp_path):
     reg = TrialRegistry(tmp_path / "trials.jsonl")
-    for i in range(3):
-        reg.record(f"t{i}", f"f{i}")
-    # Batch of 5, none registered: 3 registered + 2 fresh = 5.
-    assert effective_trials(5, reg) == 5
-    # Batch no larger than the registry: denominator stays at registry size.
-    assert effective_trials(2, reg) == 3
-    # Since-restriction drops the old trials from the registered count; the
-    # 3 batch members already registered (any time) are not re-counted as
-    # fresh, leaving only the 2 never-registered ones.
-    assert effective_trials(5, reg, since="2099-01-01") == 2
+    for tid in ["A", "B", "C"]:
+        reg.record(tid, f"fac_{tid}", timestamp="2026-12-10T00:00:00+00:00")
+    # Union of {A,B,C} with the batch IDs — not registry size + batch size.
+    assert effective_trials(["D", "E"], reg) == 5
+    assert effective_trials(["B", "D"], reg) == 4
+    assert effective_trials(["A", "B"], reg) == 3
+    # History entirely before `since`: only the batch counts.
+    assert effective_trials(["D", "E"], reg, since="2026-12-14") == 2
+
+
+def test_effective_trials_duplicate_registration_counted_once(tmp_path):
+    reg = TrialRegistry(tmp_path / "trials.jsonl")
+    for tid in ["A", "B", "C"]:
+        reg.record(tid, f"fac_{tid}", timestamp="2026-12-10T00:00:00+00:00")
+    reg.record("A", "fac_A", timestamp="2026-12-11T00:00:00+00:00")
+    # A registered twice is still one trial in the union.
+    assert effective_trials(["D", "E"], reg) == 5
+
+
+def test_effective_trials_all_outcomes_count(tmp_path):
+    reg = TrialRegistry(tmp_path / "trials.jsonl")
+    reg.record("A", "x", outcome="pass")
+    reg.record("B", "y", outcome="fail")
+    reg.record("C", "z", outcome="abandoned")
+    assert effective_trials(["D"], reg) == 4
+
+
+def test_effective_trials_research_family_scopes_history(tmp_path):
+    reg = TrialRegistry(tmp_path / "trials.jsonl")
+    reg.record("A", "x", research_family="mom")
+    reg.record("B", "y", research_family="reversal")
+    assert effective_trials(["C"], reg, research_family="mom") == 2
+    assert effective_trials(["B"], reg, research_family="mom") == 2
+
+
+def test_effective_trials_with_registry_requires_batch_ids(tmp_path):
+    reg = TrialRegistry(tmp_path / "trials.jsonl")
+    reg.record("A", "x")
+    # A bare batch size cannot tell which members overlap the ledger.
+    with pytest.raises(ValueError, match="batch_trial_ids"):
+        effective_trials(5, reg)
 
 
 def test_effective_trials_rejects_negative_batch(tmp_path):
+    with pytest.raises(ValueError):
+        effective_trials(batch_size=-1)
     reg = TrialRegistry(tmp_path / "trials.jsonl")
     with pytest.raises(ValueError):
-        effective_trials(-1, reg)
+        effective_trials(["A"], reg, batch_size=-1)
 
 
 def test_jsonl_lines_are_valid_json_objects(tmp_path):

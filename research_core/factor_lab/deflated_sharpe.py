@@ -95,6 +95,30 @@ def expected_max_sharpe(sr_variance: float, n_trials: int) -> float:
     return max(sr0, 0.0)
 
 
+def _ensure_finite(value: float, name: str) -> float:
+    """Return ``value`` as float, raising when it is not finite."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(v):
+        raise ValueError(f"{name} must be finite, got {v}")
+    return v
+
+
+def _ensure_count(value: Any, name: str, minimum: int) -> int:
+    """Return ``value`` as an exact integer count, rejecting non-integers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite integer >= {minimum}, got {value!r}")
+    v = float(value)
+    if not math.isfinite(v) or v != int(v):
+        raise ValueError(f"{name} must be a finite integer >= {minimum}, got {value!r}")
+    v = int(v)
+    if v < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {v}")
+    return v
+
+
 def deflated_sharpe_ratio(
     sr: float,
     n: int,
@@ -104,13 +128,15 @@ def deflated_sharpe_ratio(
     kurtosis: float = 3.0,
     sr_benchmark: float | None = None,
     sr_variance: float | None = None,
+    periods_per_year: float | None = None,
 ) -> float:
     """Probability that the true SR exceeds the deflated benchmark.
 
     Parameters
     ----------
     sr:
-        Observed (annualised or per-period — must be consistent) Sharpe.
+        Observed Sharpe. Per-period by default; annualized when
+        ``periods_per_year`` is given (see below).
     n:
         Number of return observations used to estimate ``sr``.
     n_trials:
@@ -121,15 +147,46 @@ def deflated_sharpe_ratio(
         *Pearson* kurtosis (fourth standardised moment; normal ≈ 3).
     sr_benchmark:
         Benchmark SR. Defaults to the expected maximum SR under the null
-        with ``n_trials`` trials (requires ``sr_variance`` then).
+        with ``n_trials`` trials (requires ``sr_variance`` then). Same
+        unit convention as ``sr``.
     sr_variance:
         Across-trial variance of SR estimates, V[SR]; required when
-        ``sr_benchmark`` is not supplied.
+        ``sr_benchmark`` is not supplied. Same unit convention as ``sr``.
+    periods_per_year:
+        Optional explicit unit declaration. When given, ``sr``,
+        ``sr_benchmark`` and ``sr_variance`` are ANNUALIZED and are
+        converted to per-period values here: SR and benchmark are divided
+        by ``sqrt(periods_per_year)``, the variance by
+        ``periods_per_year``. Example: 252 daily observations with an
+        annualized SR of 1.0 → pass ``periods_per_year=252`` and the
+        function uses the daily SR ``1/sqrt(252)``. When omitted, every
+        input must already be per-period. Units are never inferred from
+        magnitude.
     """
-    if n < 2:
-        raise ValueError(f"n must be >= 2, got {n}")
-    if n_trials < 1:
-        raise ValueError(f"n_trials must be >= 1, got {n_trials}")
+    n = _ensure_count(n, "n", 2)
+    n_trials = _ensure_count(n_trials, "n_trials", 1)
+    sr = _ensure_finite(sr, "sr")
+    skew = _ensure_finite(skew, "skew")
+    kurtosis = _ensure_finite(kurtosis, "kurtosis")
+    if sr_benchmark is not None:
+        sr_benchmark = _ensure_finite(sr_benchmark, "sr_benchmark")
+    if sr_variance is not None:
+        sr_variance = _ensure_finite(sr_variance, "sr_variance")
+        if sr_variance < 0:
+            raise ValueError(f"sr_variance must be >= 0, got {sr_variance}")
+
+    if periods_per_year is not None:
+        ppy = _ensure_finite(periods_per_year, "periods_per_year")
+        if ppy <= 0:
+            raise ValueError(f"periods_per_year must be > 0, got {ppy}")
+        # Annualized → per-period: SR scales with 1/sqrt(periods), the
+        # across-trial SR variance scales with 1/periods.
+        sr = sr / math.sqrt(ppy)
+        if sr_benchmark is not None:
+            sr_benchmark = sr_benchmark / math.sqrt(ppy)
+        if sr_variance is not None:
+            sr_variance = sr_variance / ppy
+
     if sr_benchmark is None:
         if sr_variance is None:
             raise ValueError(
@@ -175,14 +232,21 @@ def check_deflated_sharpe(
     kurtosis: float = 3.0,
     alpha: float = DEFAULT_ALPHA,
     sr_benchmark: Optional[float] = None,
+    periods_per_year: Optional[float] = None,
 ) -> DSRVerdict:
     """Gate-style wrapper: is the observed SR significant after deflation?
 
     Four-way status:
       - ``not_applicable``: no SR supplied at all (nothing to test).
       - ``insufficient_evidence``: SR present but missing inputs
-        (``n``, ``n_trials``/``sr_variance``) needed to run the test.
+        (``n``, ``n_trials``/``sr_variance``) needed to run the test, or
+        present inputs are invalid (non-finite statistics, non-integer
+        counts, ``alpha`` outside (0, 1)) — never a silent pass.
       - ``pass`` / ``fail``: DSR >= 1 - alpha, or below.
+
+    ``sr``, ``sr_benchmark`` and ``sr_variance`` are per-period unless
+    ``periods_per_year`` is given (annualized inputs, converted here —
+    see :func:`deflated_sharpe_ratio`).
     """
     if sr is None:
         return DSRVerdict(
@@ -193,9 +257,9 @@ def check_deflated_sharpe(
         )
 
     missing: list[str] = []
-    if n is None or n < 2:
+    if n is None:
         missing.append("n (number of return observations, >= 2)")
-    if n_trials is None or n_trials < 1:
+    if n_trials is None:
         missing.append("n_trials (number of independent trials, >= 1)")
     if sr_benchmark is None and (sr_variance is None or sr_variance < 0):
         missing.append("sr_variance (across-trial SR variance) or sr_benchmark")
@@ -207,15 +271,24 @@ def check_deflated_sharpe(
             details={"sr": sr},
         )
 
+    if not (isinstance(alpha, (int, float)) and 0.0 < float(alpha) < 1.0):
+        return DSRVerdict(
+            status=STATUS_INSUFFICIENT_EVIDENCE,
+            passed=False,
+            issues=[f"alpha must be in (0, 1), got {alpha!r}"],
+            details={"sr": sr},
+        )
+
     try:
         dsr = deflated_sharpe_ratio(
-            float(sr),
-            int(n),  # type: ignore[arg-type]
-            int(n_trials),  # type: ignore[arg-type]
-            skew=float(skew),
-            kurtosis=float(kurtosis),
+            sr,
+            n,  # type: ignore[arg-type]
+            n_trials,  # type: ignore[arg-type]
+            skew=skew,
+            kurtosis=kurtosis,
             sr_benchmark=sr_benchmark,
             sr_variance=sr_variance,
+            periods_per_year=periods_per_year,
         )
     except ValueError as exc:
         return DSRVerdict(
@@ -233,10 +306,13 @@ def check_deflated_sharpe(
         "n_trials": n_trials,
         "sr_benchmark": sr_benchmark
         if sr_benchmark is not None
-        else expected_max_sharpe(float(sr_variance), int(n_trials)),  # type: ignore[arg-type]
+        else expected_max_sharpe(
+            _ensure_finite(sr_variance, "sr_variance"), int(n_trials)  # type: ignore[arg-type]
+        ),
         "dsr": dsr,
         "alpha": alpha,
         "threshold": threshold,
+        "periods_per_year": periods_per_year,
     }
     issues: list[str] = []
     if not passed:

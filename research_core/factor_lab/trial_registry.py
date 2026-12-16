@@ -26,7 +26,7 @@ import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 # Recognised outcome values (free text is accepted but these are canonical).
 OUTCOME_PASS = "pass"
@@ -44,6 +44,7 @@ class TrialRecord:
     outcome: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
     timestamp: str = ""
+    research_family: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +54,7 @@ class TrialRecord:
             "outcome": self.outcome,
             "metrics": self.metrics,
             "timestamp": self.timestamp,
+            "research_family": self.research_family,
         }
 
     @classmethod
@@ -64,6 +66,7 @@ class TrialRecord:
             outcome=str(raw.get("outcome", "")),
             metrics=dict(raw.get("metrics") or {}),
             timestamp=str(raw.get("timestamp", "")),
+            research_family=str(raw.get("research_family", "")),
         )
 
 
@@ -98,6 +101,7 @@ class TrialRegistry:
         outcome: str = "",
         metrics: Optional[dict[str, Any]] = None,
         timestamp: Optional[str] = None,
+        research_family: str = "",
     ) -> TrialRecord:
         """Append one trial. ``timestamp`` defaults to UTC now."""
         rec = TrialRecord(
@@ -107,6 +111,7 @@ class TrialRegistry:
             outcome=str(outcome or ""),
             metrics=dict(metrics or {}),
             timestamp=timestamp or _utc_now_iso(),
+            research_family=str(research_family or ""),
         )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as fh:
@@ -171,24 +176,79 @@ class TrialRegistry:
 
 
 def effective_trials(
-    batch_size: int,
+    batch_trial_ids: Optional[Sequence[str]] = None,
     registry: Optional[TrialRegistry] = None,
     *,
+    batch_size: Optional[int] = None,
     since: Optional[str] = None,
+    research_family: Optional[str] = None,
 ) -> int:
     """Honest denominator for multiple-testing corrections.
 
-    Counts every registered trial (optionally restricted to those at/after
-    ``since``) plus every factor in the current batch that is *not* yet in
-    the registry — each unregistered batch member is, by construction, a
-    fresh attempt. Falls back to ``batch_size`` when no registry is given,
-    matching the previous hand-supplied ``n_trials`` behaviour.
+    With a ledger, the denominator is the size of the **union** of the
+    in-window historical trial IDs and the current batch's trial IDs,
+    computed against one ledger snapshot and — when ``research_family``
+    is given — restricted to that family. Every outcome counts (pass,
+    fail, abandoned, …); the same trial registered twice is counted once,
+    because the union is over IDs, not ledger rows.
+
+    Parameters
+    ----------
+    batch_trial_ids:
+        Trial IDs of the current batch. Required when a ``registry`` is
+        given: with only a batch size we cannot know which batch members
+        overlap the ledger, so no precise denominator can be claimed.
+    registry:
+        The ledger. ``None`` keeps the legacy batch-size-only path (no
+        ledger, nothing to overlap).
+    batch_size:
+        Legacy fallback used only when ``registry`` is ``None`` and no
+        IDs are supplied.
+    since:
+        Only ledger rows with ``timestamp >= since`` join the historical
+        set. Batch IDs always count.
+    research_family:
+        Only ledger rows recorded under this research family join the
+        historical set. Batch IDs always count.
     """
-    if batch_size < 0:
+    if isinstance(batch_trial_ids, int) or (
+        isinstance(batch_trial_ids, float) and not isinstance(batch_trial_ids, bool)
+    ):
+        raise ValueError(
+            "effective_trials() now takes the batch's trial IDs (a sequence "
+            "of strings), not a batch size: a size alone cannot tell which "
+            "members overlap the ledger. Pass batch_trial_ids=[...], or "
+            "batch_size=N without a registry for the legacy path."
+        )
+    ids = [str(t) for t in batch_trial_ids] if batch_trial_ids is not None else None
+
+    if batch_size is not None and batch_size < 0:
         raise ValueError(f"batch_size must be >= 0, got {batch_size}")
+
     if registry is None:
+        if ids is not None:
+            return len(set(ids))
+        if batch_size is None:
+            raise ValueError("either batch_trial_ids or batch_size is required")
         return batch_size
-    registered = registry.count(since=since)
-    registered_ids = {r.trial_id for r in registry.load_all()}
-    unregistered_in_batch = max(batch_size - len(registered_ids), 0)
-    return registered + unregistered_in_batch
+
+    if ids is None:
+        raise ValueError(
+            "effective_trials() with a registry requires batch_trial_ids: "
+            "a batch size alone cannot tell which members overlap the "
+            "ledger, so no precise denominator can be claimed. Pass the "
+            "batch's trial IDs, or omit the registry to keep the legacy "
+            "batch-size-only path."
+        )
+
+    # One ledger snapshot for this call.
+    records = registry.load_all()
+    historical: set[str] = set()
+    for rec in records:
+        if since is not None and rec.timestamp < since:
+            continue
+        if research_family is not None and rec.research_family != research_family:
+            continue
+        if rec.trial_id:
+            historical.add(rec.trial_id)
+    return len(historical.union(set(ids)))
