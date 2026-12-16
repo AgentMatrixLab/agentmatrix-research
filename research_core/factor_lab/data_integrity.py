@@ -282,6 +282,33 @@ def check_point_in_time(
 
     merge_keys = [code_col, version_col] if use_versions else [code_col]
 
+    # ── Required-column check BEFORE any column access. A column missing
+    # entirely means the PIT check cannot run at all: report it as a
+    # structured missing-evidence issue naming the table side and column
+    # instead of crashing with KeyError. Only the checks that depend on
+    # this evidence end here; the caller still runs its other checks.
+    missing_cols: list[dict] = []
+    for col in (code_col, as_of_col):
+        if col not in factor_df.columns:
+            missing_cols.append({"side": "factor", "column": col})
+    for col in (code_col, announce_col):
+        if col not in announcement_df.columns:
+            missing_cols.append({"side": "announcement", "column": col})
+    if missing_cols:
+        issues.append(
+            IntegrityIssue(
+                code="PIT_COLUMN_MISSING",
+                severity="warning",
+                message=(
+                    "缺少 "
+                    + "、".join(f"{m['side']}侧 {m['column']}" for m in missing_cols)
+                    + " 列，无法核对时点（证据不足）"
+                ),
+                details={"missing_columns": missing_cols},
+            )
+        )
+        return issues, False
+
     evidence_ok = True
     # ── Per-row input validation BEFORE the merge and date comparison.
     # Empty keys must not match each other (pandas merges match NaN-to-NaN),

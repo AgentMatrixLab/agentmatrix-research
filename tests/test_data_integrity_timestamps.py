@@ -506,3 +506,110 @@ def test_mixed_rows_and_swapped_order_keep_blockers():
     assert r1.status == r2.status == STATUS_FAIL
     assert {i.code for i in r1.issues} == {i.code for i in r2.issues}
     assert any(i.code == "TIMESTAMP_ORDER_VIOLATION" for i in r1.issues)
+
+
+# ── Round 8: PIT missing-column handling at the multi-input entry ────────────
+
+from research_core.factor_lab.data_integrity import (  # noqa: E402
+    STATUS_INSUFFICIENT_EVIDENCE as _SIE,
+)
+
+_R8_ANN = pd.DataFrame(
+    {
+        "code": ["A"],
+        "announcement_version": ["v2"],
+        "announcement_date": pd.to_datetime(["2024-01-02"]),
+    }
+)
+
+
+def _r8_ts(publish, ann, visible, available):
+    return pd.DataFrame(
+        {
+            "code": ["A"],
+            "announcement_version": ["v2"],
+            "publish_date": pd.to_datetime([publish]),
+            "announcement_date": pd.to_datetime([ann]),
+            "visible_date": pd.to_datetime([visible]),
+            "available_date": pd.to_datetime([available]),
+        }
+    )
+
+
+_R8_FACTOR_NO_DATE = pd.DataFrame(
+    {"code": ["A"], "announcement_version": ["v2"]}
+)
+_R8_FACTOR_OK = pd.DataFrame(
+    {"code": ["A"], "announcement_version": ["v2"], "as_of_date": pd.to_datetime(["2024-01-08"])}
+)
+
+
+def test_pit_missing_factor_column_structured_not_keyerror():
+    # Three tables together, factor_df missing as_of_date entirely: the
+    # composite entry must return a structured missing-evidence issue
+    # naming the table side and column, not raise KeyError.
+    report = run_integrity_checks(
+        "f",
+        factor_df=_R8_FACTOR_NO_DATE,
+        announcement_df=_R8_ANN,
+        timestamp_df=_r8_ts("2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"),
+    )
+    assert report.status == _SIE
+    issue = next(i for i in report.issues if i.code == "PIT_COLUMN_MISSING")
+    assert issue.severity == "warning"
+    assert issue.details["missing_columns"] == [
+        {"side": "factor", "column": "as_of_date"}
+    ]
+
+
+def test_pit_missing_column_with_order_violation_still_fails():
+    # Missing factor date AND inverted timestamps (publish 1/5 after
+    # announcement 1/2): fail, keeping BOTH the missing-evidence hint and
+    # the order violation.
+    report = run_integrity_checks(
+        "f",
+        factor_df=_R8_FACTOR_NO_DATE,
+        announcement_df=_R8_ANN,
+        timestamp_df=_r8_ts("2024-01-05", "2024-01-02", "2024-01-03", "2024-01-04"),
+    )
+    assert report.status == STATUS_FAIL
+    assert any(i.code == "PIT_COLUMN_MISSING" for i in report.issues)
+    assert any(i.code == "TIMESTAMP_ORDER_VIOLATION" for i in report.issues)
+
+
+def test_pit_missing_column_control_with_date_passes():
+    # Control: restore the factor date with legal ordering -> clean pass.
+    report = run_integrity_checks(
+        "f",
+        factor_df=_R8_FACTOR_OK,
+        announcement_df=_R8_ANN,
+        timestamp_df=_r8_ts("2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"),
+    )
+    assert report.status == STATUS_PASS
+
+
+def test_pit_timestamp_only_with_missing_date_column_no_crash():
+    # Timestamp evidence only, factor still missing the date column:
+    # must not crash; classified as insufficient evidence.
+    report = run_integrity_checks(
+        "f",
+        factor_df=_R8_FACTOR_NO_DATE,
+        timestamp_df=_r8_ts("2024-01-01", "2024-01-02", "2024-01-03", "2024-01-04"),
+    )
+    assert report.status == _SIE
+
+
+def test_pit_missing_announcement_column_structured():
+    # announcement_df missing the announcement_date column entirely:
+    # structured issue naming the announcement side, no KeyError.
+    ann_bad = _R8_ANN.drop(columns=["announcement_date"])
+    report = run_integrity_checks(
+        "f",
+        factor_df=_R8_FACTOR_OK,
+        announcement_df=ann_bad,
+    )
+    assert report.status == _SIE
+    issue = next(i for i in report.issues if i.code == "PIT_COLUMN_MISSING")
+    assert issue.details["missing_columns"] == [
+        {"side": "announcement", "column": "announcement_date"}
+    ]
