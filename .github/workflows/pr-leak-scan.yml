@@ -29,4 +29,6 @@ jobs:
         run: python -m pip install --quiet pytest
 
       - name: Run leak hygiene scan
-        run: python -m pytest -q tests/test_repo_leak_hygiene.py
+        # --noconftest: the shared conftest pulls in numpy/pandas; this static
+        # scan is test-only and needs nothing but pytest itself.
+        run: python -m pytest -q --noconftest tests/test_repo_leak_hygiene.py
