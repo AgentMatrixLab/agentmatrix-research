@@ -18,6 +18,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+# Demo panel shape. 60 business days was too short: any factor with a window >= 60
+# produced zero valid points and was reported as coverage_ratio = 0 (a false negative).
+DEMO_PERIODS = 320
+DEMO_CODES = 8
+
 
 def failed_result(message: str, *, factor_name: str | None = None) -> dict[str, Any]:
     payload: dict[str, Any] = {
@@ -95,31 +100,45 @@ def validate_submission(sub_dir: str) -> dict[str, Any]:
     factor_name = spec.get("factor_name", "unknown")
     required_fields = spec.get("required_fields", [])
 
-    # Build demo panel
+    # Build demo panel (deterministic: fixed seed, no wall-clock dependency)
     import numpy as np
     import pandas as pd
 
     rng = np.random.default_rng(42)
-    dates = pd.date_range("2021-01-01", periods=60, freq="B")
-    codes = [f"stock_{idx:03d}" for idx in range(1, 9)]
+    dates = pd.date_range("2021-01-01", periods=DEMO_PERIODS, freq="B")
+    codes = [f"stock_{idx:03d}" for idx in range(1, DEMO_CODES + 1)]
 
     records = []
     for code_idx, code in enumerate(codes):
         close = 12 + code_idx * 2.5
+        float_shares = 8.0e8 + 1.0e8 * code_idx
         for date in dates:
             shock = rng.normal(0.0006 * (code_idx + 1), 0.015)
             close = max(close * (1 + shock), 1.0)
+            volume = int(rng.integers(500_000, 5_000_000))
             records.append({
                 "date": date, "code": code,
                 "open": max(close * (1 + rng.normal(0, 0.004)), 0.5),
                 "high": max(close * (1 + abs(rng.normal(0, 0.01))), close),
                 "low": min(close * (1 - abs(rng.normal(0, 0.01))), close),
                 "close": close,
-                "volume": int(rng.integers(500_000, 5_000_000)),
+                "volume": volume,
                 "amount": int(rng.integers(5_000_000, 50_000_000)),
+                "float_shares": float_shares,
+                "turnover_rate": round(volume / float_shares, 8),
             })
 
     panel = pd.DataFrame(records)
+
+    # Fields that submissions may declare but that the demo panel does not store raw:
+    # derive them here (returns / vwap / index_returns) so that turnover- and
+    # benchmark-related submissions can be validated. Fundamental and analyst fields
+    # are deliberately NOT synthesised: they keep failing loudly instead of being faked.
+    ordered = panel.sort_values(["code", "date"], kind="mergesort")
+    panel["returns"] = ordered.groupby("code", sort=False)["close"].pct_change().reindex(panel.index)
+    panel["vwap"] = panel["amount"] / panel["volume"].replace(0, np.nan)
+    index_close = panel.groupby("date")["close"].mean().sort_index()
+    panel["index_returns"] = panel["date"].map(index_close.pct_change())
 
     # Check field coverage
     available = set(panel.columns)
@@ -131,7 +150,9 @@ def validate_submission(sub_dir: str) -> dict[str, Any]:
             "status": "failed",
             "checks": [
                 {"name": "field_mapping_match", "status": "failed",
-                 "description": f"输入字段未覆盖规格要求。缺失: {sorted(missing)}"}
+                 "description": (f"输入字段未覆盖规格要求。缺失: {sorted(missing)}。"
+                                 f"demo 面板可由 OHLCV 合成的字段为 {sorted(available)}；"
+                                 "基本面 / 分析师类字段不在其中，需真值文件或外部面板。")}
             ],
             "evaluation": {},
         }
@@ -164,16 +185,19 @@ def validate_submission(sub_dir: str) -> dict[str, Any]:
     factor_frame = panel[["date", "code"]].copy()
     factor_frame[factor_name] = factor_series
 
-    # Run evaluation
-    from research_core.factor_lab.evaluation import compute_forward_returns, summarize_factor_frame
+    # Run evaluation.
+    # NOTE: summarize_factor_frame() no longer exists in research_core.factor_lab.evaluation;
+    # the supported entry point is build_factor_evaluation_report(), whose
+    # summary.metrics[name] carries the keys read below.
+    from research_core.factor_lab.evaluation import build_factor_evaluation_report
 
-    factor_frame["forward_return_1d"] = compute_forward_returns(
-        panel[["date", "code", "close"]].sort_values(["code", "date"]).reset_index(drop=True),
-        price_col="close",
+    eval_report = build_factor_evaluation_report(
+        panel,
+        factor_frame,
+        factor_names=[factor_name],
+        library=str(spec.get("library", "custom")),
     )
-    eval_summary = summarize_factor_frame(factor_frame, factor_names=[factor_name])
-
-    metrics = eval_summary["metrics"].get(factor_name, {})
+    metrics = eval_report.get("summary", {}).get("metrics", {}).get(factor_name, {})
 
     # Check thresholds
     checks = [
