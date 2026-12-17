@@ -16,6 +16,10 @@ Three checks:
      other operators.
   3. Survivorship: delisted tickers must remain in the historical universe.
 
+Optionally (``timestamp_df``), the four-timestamp contract: every data
+source must declare publish/announcement/visible/available dates in
+non-decreasing order, so the point-in-time anchor itself is trustworthy.
+
 Every report carries a four-way status so reviewers can tell "verified
 clean" apart from "could not verify":
 
@@ -278,6 +282,33 @@ def check_point_in_time(
 
     merge_keys = [code_col, version_col] if use_versions else [code_col]
 
+    # ── Required-column check BEFORE any column access. A column missing
+    # entirely means the PIT check cannot run at all: report it as a
+    # structured missing-evidence issue naming the table side and column
+    # instead of crashing with KeyError. Only the checks that depend on
+    # this evidence end here; the caller still runs its other checks.
+    missing_cols: list[dict] = []
+    for col in (code_col, as_of_col):
+        if col not in factor_df.columns:
+            missing_cols.append({"side": "factor", "column": col})
+    for col in (code_col, announce_col):
+        if col not in announcement_df.columns:
+            missing_cols.append({"side": "announcement", "column": col})
+    if missing_cols:
+        issues.append(
+            IntegrityIssue(
+                code="PIT_COLUMN_MISSING",
+                severity="warning",
+                message=(
+                    "缺少 "
+                    + "、".join(f"{m['side']}侧 {m['column']}" for m in missing_cols)
+                    + " 列，无法核对时点（证据不足）"
+                ),
+                details={"missing_columns": missing_cols},
+            )
+        )
+        return issues, False
+
     evidence_ok = True
     # ── Per-row input validation BEFORE the merge and date comparison.
     # Empty keys must not match each other (pandas merges match NaN-to-NaN),
@@ -458,6 +489,447 @@ def check_survivorship(
     return issues
 
 
+# ── Four-timestamp contract (发布 / 公告 / 可见 / 可用) ──────────────────────
+# Every data source feeding a factor must declare four timestamps, in
+# non-decreasing order. The LAST one (available_date) is the only safe
+# point-in-time anchor: a factor row may use the source only from the date
+# the data was actually usable, not merely announced or visible.
+TIMESTAMP_ORDER: tuple[str, ...] = (
+    "publish_date",       # 发布：数据在源端生成/发布
+    "announcement_date",  # 公告：对外公告
+    "visible_date",       # 可见：终端用户可见
+    "available_date",     # 可用：可入模使用（最保守锚点）
+)
+TIMESTAMP_LABELS = {
+    "publish_date": "发布时间",
+    "announcement_date": "公告时间",
+    "visible_date": "可见时间",
+    "available_date": "可用时间",
+}
+
+
+def pit_anchor_column(df: pd.DataFrame) -> Optional[str]:
+    """Return the most conservative timestamp column present in ``df``.
+
+    Preference order: available_date > visible_date > announcement_date >
+    publish_date. Returns None when the frame carries none of the four.
+    """
+    if df is None:
+        return None
+    for col in reversed(TIMESTAMP_ORDER):
+        if col in df.columns:
+            return col
+    return None
+
+
+def check_timestamp_alignment(
+    timestamp_df: Optional[pd.DataFrame],
+    *,
+    publish_col: str = "publish_date",
+    announce_col: str = "announcement_date",
+    visible_col: str = "visible_date",
+    available_col: str = "available_date",
+) -> tuple[list[IntegrityIssue], bool]:
+    """Verify the four-timestamp contract on a data-source table.
+
+    ``timestamp_df``: one row per data source (or per source/security pair)
+    carrying any subset of the four timestamp columns. Checks:
+
+    1. All four columns must be present; missing ones are reported as a
+       warning and make the evidence insufficient (a source that cannot
+       state when its data becomes usable cannot be PIT-verified).
+    2. Every present timestamp must parse as a date; unparseable values
+       are a warning and those rows are excluded from ordering checks.
+    3. Timestamps must be non-decreasing along
+       publish → announcement → visible → available. Any inversion is a
+       BLOCKER: it means one of the declared dates cannot be trusted as a
+       point-in-time anchor.
+
+    Returns ``(issues, evidence_ok)`` following the same convention as
+    :func:`check_point_in_time`.
+    """
+    issues: list[IntegrityIssue] = []
+    cols = {
+        "publish": publish_col,
+        "announce": announce_col,
+        "visible": visible_col,
+        "available": available_col,
+    }
+    if timestamp_df is None or timestamp_df.empty:
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMPS_EVIDENCE_MISSING",
+                severity="warning",
+                message="缺少数据源四时点表，无法核对发布/公告/可见/可用对齐（证据不足）",
+                details={"expected_columns": list(cols.values())},
+            )
+        )
+        return issues, False
+
+    present = {role: col for role, col in cols.items() if col in timestamp_df.columns}
+    missing = [col for col in cols.values() if col not in present.values()]
+    evidence_ok = True
+    if missing:
+        evidence_ok = False
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMPS_INCOMPLETE",
+                severity="warning",
+                message=(
+                    f"四时点表缺少 {len(missing)} 列："
+                    + "、".join(TIMESTAMP_LABELS.get(c, c) for c in missing)
+                    + "（证据不足）"
+                ),
+                details={"missing_columns": missing},
+            )
+        )
+    if not present:
+        return issues, evidence_ok
+
+    parsed = pd.DataFrame(index=timestamp_df.index)
+    for col in present.values():
+        parsed[col] = pd.to_datetime(timestamp_df[col], errors="coerce")
+
+    unparseable = parsed.isna().any(axis=1)
+    if unparseable.any():
+        evidence_ok = False
+        bad_cols = [
+            col
+            for col in parsed.columns
+            if parsed[col].isna().any()
+        ]
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMPS_UNPARSEABLE",
+                severity="warning",
+                message=(
+                    f"{int(unparseable.sum())} 行时点值缺失或无法解析，"
+                    "这些行不参与时点对齐核对（证据不足）"
+                ),
+                details={
+                    "n_bad_rows": int(unparseable.sum()),
+                    "columns_with_bad_values": bad_cols,
+                },
+            )
+        )
+
+    valid = parsed[~unparseable]
+    ordered_cols = [cols[role] for role in ("publish", "announce", "visible", "available") if role in present]
+    # Every KNOWN timestamp must respect the declared order, not only
+    # adjacent pairs: with announcement_date missing, publish > visible is
+    # still a real inversion and must be reported. Missing columns and
+    # missing values follow the same principle — both simply drop out of
+    # the pairwise comparison without hiding the remaining pairs.
+    for i, earlier in enumerate(ordered_cols):
+        for later in ordered_cols[i + 1:]:
+            # Per-pair validity: a row with one missing/unparseable timestamp
+            # must not hide an inversion between the other pairs (e.g. a row
+            # with publish > announce but a missing visible_date still carries
+            # a known ordering violation).
+            pair_valid = parsed[[earlier, later]].dropna()
+            inverted = pair_valid[pair_valid[earlier] > pair_valid[later]]
+            if inverted.empty:
+                continue
+            issues.append(
+                IntegrityIssue(
+                    code="TIMESTAMP_ORDER_VIOLATION",
+                    severity="blocker",
+                    message=(
+                        f"{len(inverted)} 行时点顺序颠倒："
+                        f"{TIMESTAMP_LABELS.get(earlier, earlier)} 晚于 "
+                        f"{TIMESTAMP_LABELS.get(later, later)}，"
+                        "时点锚点不可信"
+                    ),
+                    details={
+                        "earlier_column": earlier,
+                        "later_column": later,
+                        "n_rows": int(len(inverted)),
+                        "first_rows": inverted.head(5).to_dict(orient="records"),
+                    },
+                )
+            )
+    return issues, evidence_ok
+
+
+# Candidate key columns that may uniquely identify a timestamp-evidence row
+# on both the factor side and the evidence side. Row order is never used.
+TIMESTAMP_LINKAGE_KEYS: tuple[str, ...] = ("source", "code", "announcement_version")
+
+
+def _declares_identity(series: pd.Series) -> bool:
+    """True when ``series`` carries at least one non-empty declared value."""
+    s = series.astype(str).str.strip()
+    lowered = s.str.lower()
+    return bool((s.ne("") & lowered.ne("nan") & lowered.ne("none") & lowered.ne("nat")).any())
+
+
+def check_factor_timestamp_alignment(
+    factor_df: pd.DataFrame,
+    timestamp_df: pd.DataFrame,
+    *,
+    as_of_col: str = "as_of_date",
+    version_col: Optional[str] = None,
+) -> tuple[list[IntegrityIssue], bool]:
+    """Link every factor row to a concrete available timestamp and verify it.
+
+    Each factor row is matched to timestamp-evidence rows via the shared
+    linkage keys (source / code / announcement version) that BOTH frames
+    carry. Row order is never used as a key. A factor row counts as
+    verified only when:
+
+    - the linkage keys are non-empty on both sides and match exactly one
+      distinct evidence row (after collapsing exact duplicates);
+    - every identity the factor row DECLARES (version/source) is provable
+      in the evidence table — a key present on the factor side but absent
+      from the evidence table cannot be assumed to match;
+    - the matched evidence row has a parseable ``available_date``;
+    - the row's ``as_of_date`` is parseable and not earlier than the
+      available date. An earlier as-of is a BLOCKER: the factor used data
+      before it was usable ("已公告不等于已可用").
+
+    Missing linkage, ambiguous linkage, a declared identity the evidence
+    table cannot prove, or a missing/unparseable available date or as-of
+    date make that row unverified — the evidence is insufficient, but
+    independently verifiable rows are still checked.
+
+    Returns ``(issues, evidence_ok)``.
+    """
+    issues: list[IntegrityIssue] = []
+    if factor_df is None or factor_df.empty:
+        return issues, True
+    if timestamp_df is None or timestamp_df.empty:
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_LINKAGE_MISSING",
+                severity="warning",
+                message="四时点证据表为空，因子行无法关联到可用时点（证据不足）",
+                details={"n_factor_rows": int(len(factor_df))},
+            )
+        )
+        return issues, False
+
+    candidate_keys = list(TIMESTAMP_LINKAGE_KEYS)
+    if version_col and version_col not in candidate_keys:
+        candidate_keys.append(version_col)
+
+    # Evidence boundaries: a required column missing entirely means the
+    # linkage check cannot run at all. Report it structurally instead of
+    # crashing; the other independent checks still execute.
+    missing_cols: list[dict] = []
+    if as_of_col not in factor_df.columns:
+        missing_cols.append({"side": "factor", "column": as_of_col})
+    if "available_date" not in timestamp_df.columns:
+        missing_cols.append({"side": "timestamp", "column": "available_date"})
+    if missing_cols:
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_COLUMN_MISSING",
+                severity="warning",
+                message=(
+                    "缺少 "
+                    + "、".join(f"{m['side']}侧 {m['column']}" for m in missing_cols)
+                    + " 列，无法把因子行关联到可用时点（证据不足）"
+                ),
+                details={
+                    "missing_columns": missing_cols,
+                    "n_factor_rows": int(len(factor_df)),
+                },
+            )
+        )
+        return issues, False
+
+    shared_keys = [
+        k
+        for k in candidate_keys
+        if k in factor_df.columns and k in timestamp_df.columns
+    ]
+    if not shared_keys:
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_LINKAGE_MISSING",
+                severity="warning",
+                message=(
+                    "因子表与四时点表没有共同关联键（source/code/版本），"
+                    "无法把因子行关联到可用时点（证据不足）"
+                ),
+                details={
+                    "factor_columns": list(factor_df.columns),
+                    "timestamp_columns": list(timestamp_df.columns),
+                },
+            )
+        )
+        return issues, False
+
+    # Identity the factor side declares but the evidence table cannot
+    # prove: the key exists on the factor side with declared values, yet
+    # the evidence table does not carry it. Such rows must not be treated
+    # as verified through the remaining keys alone. ``code`` is exempt: a
+    # per-source evidence table legitimately covers every security of
+    # that source, so a missing code column is not an unprovable
+    # identity (multi-row collisions are caught by the ambiguity check).
+    declared_unshared = [
+        k
+        for k in candidate_keys
+        if k != "code"
+        and k in factor_df.columns
+        and k not in timestamp_df.columns
+        and _declares_identity(factor_df[k])
+    ]
+
+    # Collapse exact duplicate evidence rows so identical repeats do not
+    # read as ambiguity; genuinely distinct rows do. Positional index is
+    # used throughout so duplicate labels on either side cannot misalign.
+    evidence = timestamp_df.drop_duplicates().reset_index(drop=True)
+
+    as_of_parsed = pd.to_datetime(factor_df[as_of_col], errors="coerce").reset_index(drop=True)
+    available_parsed = pd.to_datetime(evidence["available_date"], errors="coerce").reset_index(drop=True)
+
+    evidence_ok = True
+    n_unverified = 0
+    n_violations = 0
+    missing_keys: list[dict] = []
+    ambiguous_keys: list[dict] = []
+    unverifiable: list[dict] = []
+    identity_unprovable: list[dict] = []
+    violations: list[dict] = []
+
+    for pos, (idx, row) in enumerate(factor_df.iterrows()):
+        key_values = {k: row[k] for k in shared_keys}
+        # A declared identity the evidence table cannot prove: the factor
+        # row states a version/source the evidence table does not carry.
+        # It must not be verified through the remaining keys alone.
+        unprovable_here = [
+            k for k in declared_unshared if k in row and _declares_identity(pd.Series([row[k]]))
+        ]
+        if unprovable_here:
+            n_unverified += 1
+            if len(identity_unprovable) < 5:
+                identity_unprovable.append(
+                    {
+                        "row": int(pos),
+                        "declared_keys": unprovable_here,
+                        **{k: _jsonable(row[k]) for k in candidate_keys if k in factor_df.columns},
+                    }
+                )
+            continue
+        # Empty keys must not match anything (and never each other).
+        if any(pd.isna(v) or (isinstance(v, str) and not v.strip()) for v in key_values.values()):
+            n_unverified += 1
+            unverifiable.append({"row": int(pos), "reason": "empty_linkage_key", **{k: _jsonable(v) for k, v in key_values.items()}})
+            continue
+        mask = pd.Series(True, index=evidence.index)
+        for k, v in key_values.items():
+            ev_vals = evidence[k]
+            mask &= ev_vals.astype(str).str.strip() == str(v).strip()
+        matched = evidence[mask]
+        if matched.empty:
+            n_unverified += 1
+            if len(missing_keys) < 5:
+                missing_keys.append({"row": int(pos), **{k: _jsonable(v) for k, v in key_values.items()}})
+            continue
+        if len(matched) > 1:
+            n_unverified += 1
+            if len(ambiguous_keys) < 5:
+                ambiguous_keys.append(
+                    {"row": int(pos), "n_matches": int(len(matched)), **{k: _jsonable(v) for k, v in key_values.items()}}
+                )
+            continue
+        ev_pos = matched.index[0]
+        avail = available_parsed.iloc[ev_pos]
+        as_of = as_of_parsed.iloc[pos]
+        if pd.isna(avail):
+            n_unverified += 1
+            if len(unverifiable) < 5:
+                unverifiable.append({"row": int(pos), "reason": "available_date_missing_or_unparseable", **{k: _jsonable(v) for k, v in key_values.items()}})
+            continue
+        if pd.isna(as_of):
+            n_unverified += 1
+            if len(unverifiable) < 5:
+                unverifiable.append({"row": int(pos), "reason": "as_of_date_missing_or_unparseable", **{k: _jsonable(v) for k, v in key_values.items()}})
+            continue
+        if as_of < avail:
+            n_violations += 1
+            if len(violations) < 5:
+                violations.append(
+                    {
+                        "row": int(pos),
+                        "as_of_date": as_of.strftime("%Y-%m-%d"),
+                        "available_date": avail.strftime("%Y-%m-%d"),
+                        **{k: _jsonable(v) for k, v in key_values.items()},
+                    }
+                )
+
+    if missing_keys:
+        evidence_ok = False
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_LINKAGE_MISSING",
+                severity="warning",
+                message=f"{len(missing_keys)} 条因子行在四时点表中找不到关联证据（证据不足）",
+                details={"n_rows": len(missing_keys), "linkage_keys": shared_keys, "examples": missing_keys},
+            )
+        )
+    if ambiguous_keys:
+        evidence_ok = False
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_LINKAGE_AMBIGUOUS",
+                severity="warning",
+                message=f"{len(ambiguous_keys)} 条因子行的关联证据不唯一，无法确定可用时点（证据不足）",
+                details={"n_rows": len(ambiguous_keys), "linkage_keys": shared_keys, "examples": ambiguous_keys},
+            )
+        )
+    if unverifiable:
+        evidence_ok = False
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_ANCHOR_MISSING",
+                severity="warning",
+                message=f"{len(unverifiable)} 条因子行缺少可用时点或可解析的使用日期，无法核验（证据不足）",
+                details={"n_rows": len(unverifiable), "examples": unverifiable},
+            )
+        )
+    if identity_unprovable:
+        evidence_ok = False
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_IDENTITY_UNPROVABLE",
+                severity="warning",
+                message=(
+                    f"{len(identity_unprovable)} 条因子行声明了版本/来源，"
+                    "但四时点表无法证明同一条记录的标识（证据不足）"
+                ),
+                details={
+                    "n_rows": len(identity_unprovable),
+                    "declared_keys": sorted({k for r in identity_unprovable for k in r["declared_keys"]}),
+                    "examples": identity_unprovable,
+                },
+            )
+        )
+    if violations:
+        issues.append(
+            IntegrityIssue(
+                code="TIMESTAMP_ANCHOR_VIOLATION",
+                severity="blocker",
+                message=(
+                    f"{n_violations} 条因子行的使用日期早于数据可用日："
+                    "已公告不等于已可用，存在时点违规"
+                ),
+                details={"n_rows": n_violations, "linkage_keys": shared_keys, "first_rows": violations},
+            )
+        )
+    return issues, evidence_ok
+
+
+def _jsonable(value):
+    """Best-effort conversion of a linkage-key value to JSON-safe scalars."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return None
+    if isinstance(value, (int, float, str, bool)):
+        return value
+    return str(value)
+
+
 def run_integrity_checks(
     factor_name: str,
     *,
@@ -467,13 +939,14 @@ def run_integrity_checks(
     universe_codes: Optional[set[str]] = None,
     delisted_codes: Optional[set[str]] = None,
     version_col: Optional[str] = None,
+    timestamp_df: Optional[pd.DataFrame] = None,
 ) -> IntegrityReport:
     """Run all applicable integrity checks and return a single report.
 
     The report ``status`` distinguishes four outcomes:
 
-    - ``fail``: any blocker was found (look-ahead, PIT violation or
-      survivorship gap).
+    - ``fail``: any blocker was found (look-ahead, PIT violation,
+      survivorship gap or four-timestamp inversion).
     - ``insufficient_evidence``: a check was requested but its evidence is
       missing — e.g. factor rows were given without any announcement data,
       or no factor row could be matched to an announcement.
@@ -498,6 +971,23 @@ def run_integrity_checks(
         issues.extend(pit_issues)
         if not pit_evidence_ok:
             evidence_sufficient = False
+
+    if timestamp_df is not None:
+        checks_requested += 1
+        ts_issues, ts_evidence_ok = check_timestamp_alignment(timestamp_df)
+        issues.extend(ts_issues)
+        if not ts_evidence_ok:
+            evidence_sufficient = False
+        if factor_df is not None and not factor_df.empty:
+            # The standalone timestamp-table check above only proves the
+            # declared order; it cannot substitute for verifying each
+            # factor row against its own available date.
+            link_issues, link_evidence_ok = check_factor_timestamp_alignment(
+                factor_df, timestamp_df, version_col=version_col
+            )
+            issues.extend(link_issues)
+            if not link_evidence_ok:
+                evidence_sufficient = False
 
     if universe_codes is not None or delisted_codes is not None:
         checks_requested += 1
