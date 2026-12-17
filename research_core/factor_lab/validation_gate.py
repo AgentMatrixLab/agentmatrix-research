@@ -25,6 +25,10 @@ from typing import Any, Optional
 import numpy as np
 
 from research_core.factor_lab.inference import multiple_testing_correction
+from research_core.factor_lab.statistical_corrections import (
+    bhy_multiple_testing_correction,
+    newey_west_t_test,
+)
 
 
 def _ic_two_sided_pvalue(
@@ -284,6 +288,7 @@ class ValidationGate:
         multiple_testing: Optional[str] = None,
         n_trials: Optional[int] = None,
         alpha: float = 0.05,
+        ic_overlap_periods: Optional[int] = None,
     ) -> list[GateVerdict]:
         """Evaluate multiple factors at once.
 
@@ -291,8 +296,8 @@ class ValidationGate:
             factors: list of per-factor metric dicts (see evaluate()).
                 Each dict may carry a ``trial_id``; otherwise a unique trial
                 ID is derived from the factor's position in the batch.
-            multiple_testing: None (off, backward compatible), "fdr_bh" or
-                "bonferroni". When set, an additional
+            multiple_testing: None (off, backward compatible), "fdr_bh",
+                "bonferroni" or "bhy". When set, an additional
                 ``ic_significance_corrected`` gate is applied and the final
                 conclusion is conservative: a factor may only be marked
                 passed when its IC significance survives the correction.
@@ -300,13 +305,19 @@ class ValidationGate:
                 p-value) and small-sample unreliability (fewer than
                 ``MIN_RELIABLE_OBSERVATIONS`` observations) all force
                 ``passed=False`` — none of them can be reported as a
-                significant pass.
+                significant pass. "bhy" 使用 Benjamini-Yekutieli (2001)
+                校正，在因子族内任意相关结构下控制错误发现率（BH 只在
+                独立/PRDS 下成立）。
             n_trials: effective number of simultaneous tests. Defaults to
                 the size of the whole submission batch (``len(factors)``),
                 regardless of how many factors have computable p-values.
                 Pass a larger number to account for variants tried and
                 silently discarded before this batch.
             alpha: family-wise / FDR significance level.
+            ic_overlap_periods: IC 序列的重叠期数 h（如月度调仓 h=21、
+                5 日调仓 h=5）。设置后 IC p 值改用 Newey-West HAC 检验
+                （带宽下限 3(h-1)），修正重叠前向收益导致的 p 值虚高；
+                None 时保持普通正态近似 p 值，存量行为不变。
         """
         results: list[GateVerdict] = []
         # When correction is enabled, per-record IC evidence is validated
@@ -315,10 +326,10 @@ class ValidationGate:
         # never scored with a fabricated 0. It also stays in the trial
         # denominator — the correction still covers the whole batch.
         if multiple_testing is not None:
-            if multiple_testing not in ("fdr_bh", "bonferroni"):
+            if multiple_testing not in ("fdr_bh", "bonferroni", "bhy"):
                 raise ValueError(
                     f"unknown multiple_testing method {multiple_testing!r}: "
-                    "expected None (off), 'fdr_bh' or 'bonferroni'"
+                    "expected None (off), 'fdr_bh', 'bonferroni' or 'bhy'"
                 )
             for f in factors:
                 problem = self._ic_evidence_problem(f)
@@ -337,6 +348,7 @@ class ValidationGate:
             self._apply_multiple_testing(
                 factors, results, method=multiple_testing,
                 n_trials=n_trials, alpha=alpha,
+                ic_overlap_periods=ic_overlap_periods,
             )
             return results
 
@@ -391,6 +403,33 @@ class ValidationGate:
             )
         return None
 
+    @staticmethod
+    def _ic_pvalue(
+        f: dict[str, Any], ic_overlap_periods: Optional[int]
+    ) -> Optional[float]:
+        """Compute the raw IC p-value for one factor record.
+
+        ic_overlap_periods 为 None 时用普通正态近似（存量行为不变）；
+        设置后改用 Newey-West HAC t 检验（带宽下限 3(h-1)），修正重叠
+        前向收益导致的 p 值虚高。无法计算时返回 None。
+        """
+        if ic_overlap_periods is None:
+            return _ic_two_sided_pvalue(
+                float(f["ic_mean"]), float(f["ic_std"]), int(f["n_observations"])
+            )
+        # 重叠场景：需要原始 IC 序列才能做 HAC 检验；记录里带 ic_series
+        # 时用它，否则退回正态近似（调用方无法凭空构造序列）。
+        series = f.get("ic_series")
+        if series is None:
+            return _ic_two_sided_pvalue(
+                float(f["ic_mean"]), float(f["ic_std"]), int(f["n_observations"])
+            )
+        res = newey_west_t_test(series, overlap_periods=ic_overlap_periods)
+        p = res.get("p_value")
+        if p is None or not np.isfinite(p):
+            return None
+        return float(p)
+
     def _apply_multiple_testing(
         self,
         factors: list[dict[str, Any]],
@@ -399,6 +438,7 @@ class ValidationGate:
         method: str,
         n_trials: Optional[int],
         alpha: float,
+        ic_overlap_periods: Optional[int] = None,
     ) -> None:
         """Attach an IC-significance-corrected gate to every verdict.
 
@@ -437,9 +477,7 @@ class ValidationGate:
                 )
                 raw_p_by_pos.append(None)
                 continue
-            p = _ic_two_sided_pvalue(
-                float(f["ic_mean"]), ic_std, n_obs
-            )
+            p = self._ic_pvalue(f, ic_overlap_periods)
             if p is None:
                 insufficient.append("missing IC p-value evidence")
                 raw_p_by_pos.append(None)
@@ -462,9 +500,16 @@ class ValidationGate:
             pad = {f"__gate0_pad_{j}": 1.0 for j in range(pad_count)}
             correction_input = {**correction_input, **pad}
 
-        corrected = multiple_testing_correction(
-            correction_input, method=method, alpha=alpha
-        )
+        if method == "bhy":
+            # BHY：任意相关结构下的 FDR 控制。n_tests 用完整候选族大小，
+            # 未提交 p 值的隐式不拒绝（与 BH 路径的 pad 语义一致）。
+            corrected = bhy_multiple_testing_correction(
+                correction_input, fdr=alpha, n_tests=effective_trials
+            )
+        else:
+            corrected = multiple_testing_correction(
+                correction_input, method=method, alpha=alpha
+            )
 
         for i, verdict in enumerate(verdicts):
             reason = insufficient[i]
