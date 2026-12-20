@@ -315,10 +315,31 @@ class ValidationGate:
                 silently discarded before this batch.
             alpha: family-wise / FDR significance level.
             ic_overlap_periods: IC 序列的重叠期数 h（如月度调仓 h=21、
-                5 日调仓 h=5）。设置后 IC p 值改用 Newey-West HAC 检验
-                （带宽下限 3(h-1)），修正重叠前向收益导致的 p 值虚高；
-                None 时保持普通正态近似 p 值，存量行为不变。
+                5 日调仓 h=5）。设置后，携带有效 ``ic_series`` 的记录改用
+                Newey-West HAC 检验（带宽下限 3(h-1)）计算 IC p 值，修正
+                重叠前向收益导致的 p 值虚高；未携带 ``ic_series`` 的记录
+                因缺证不能通过修正门（仍计入家族），不会退回基于汇总值的
+                正态近似 p——不把未经修正的结果标作已修正。样本门槛以
+                用于 HAC 的有效 IC 观测个数为准，不信任外部声称的
+                ``n_observations``。None 时保持普通正态近似 p 值，存量
+                行为不变。必须为正整数，否则拒绝该参数组合。
         """
+        if ic_overlap_periods is not None:
+            if (
+                isinstance(ic_overlap_periods, bool)
+                or not isinstance(
+                    ic_overlap_periods, (int, np.integer, float, np.floating)
+                )
+                or not np.isfinite(ic_overlap_periods)
+                or float(ic_overlap_periods) != int(ic_overlap_periods)
+                or int(ic_overlap_periods) < 1
+            ):
+                raise ValueError(
+                    "ic_overlap_periods must be a positive integer holding "
+                    f"period h, got {ic_overlap_periods!r}"
+                )
+            ic_overlap_periods = int(ic_overlap_periods)
+
         results: list[GateVerdict] = []
         # When correction is enabled, per-record IC evidence is validated
         # BEFORE base scoring: a record with explicitly invalid evidence
@@ -332,7 +353,7 @@ class ValidationGate:
                     "expected None (off), 'fdr_bh', 'bonferroni' or 'bhy'"
                 )
             for f in factors:
-                problem = self._ic_evidence_problem(f)
+                problem = self._record_evidence_problem(f, ic_overlap_periods)
                 if problem is not None:
                     verdict = GateVerdict(
                         factor_name=f.get("name", "unknown"),
@@ -403,32 +424,79 @@ class ValidationGate:
             )
         return None
 
+    def _record_evidence_problem(
+        self, f: dict[str, Any], ic_overlap_periods: Optional[int]
+    ) -> Optional[str]:
+        """Dispatch evidence validation by p-value path.
+
+        HAC path (``ic_overlap_periods`` set): the raw ``ic_series`` is the
+        evidence — claimed summary statistics (``n_observations`` included)
+        are not trusted. Legacy path: summary-statistics validation.
+        """
+        if ic_overlap_periods is not None:
+            return self._hac_series_problem(
+                f.get("ic_series"), ic_overlap_periods
+            )
+        return self._ic_evidence_problem(f)
+
+    @staticmethod
+    def _hac_series_problem(
+        series: Any, ic_overlap_periods: int
+    ) -> Optional[str]:
+        """Return a reason string when the record cannot support a HAC IC
+        p-value; ``None`` when the series is well-formed.
+
+        Contract: the series must be a non-empty 1-D numeric array with no
+        non-finite values. Missing dates are NOT compressed — the caller
+        must align the series to the effective observation window first,
+        otherwise the HAC lags would silently stop matching the original
+        trading calendar.
+        """
+        if series is None:
+            return (
+                "ic_overlap_periods is set but the record carries no "
+                "ic_series: HAC correction cannot run on summary statistics, "
+                "and falling back to the normal-approximation p would report "
+                "an uncorrected result as corrected — the record stays in "
+                "the family without a corrected pass"
+            )
+        try:
+            arr = np.asarray(series, dtype=float)
+        except (TypeError, ValueError) as exc:
+            return f"ic_series is not convertible to a numeric array: {exc}"
+        if arr.ndim != 1:
+            return f"ic_series must be 1-D, got shape {arr.shape}"
+        if arr.size == 0:
+            return "ic_series is empty"
+        if not np.all(np.isfinite(arr)):
+            return (
+                "ic_series contains non-finite values (missing dates): HAC "
+                "does not compress missing periods while claiming the "
+                "original trading-calendar lag — align the series to the "
+                "effective observation window first"
+            )
+        return None
+
     @staticmethod
     def _ic_pvalue(
         f: dict[str, Any], ic_overlap_periods: Optional[int]
     ) -> Optional[float]:
         """Compute the raw IC p-value for one factor record.
 
-        ic_overlap_periods 为 None 时用普通正态近似（存量行为不变）；
-        设置后改用 Newey-West HAC t 检验（带宽下限 3(h-1)），修正重叠
-        前向收益导致的 p 值虚高。无法计算时返回 None。
+        Legacy normal-approximation path (``ic_overlap_periods`` is None).
+        The HAC path is handled separately in ``_apply_multiple_testing``
+        because its evidence (the raw IC series) and sample threshold
+        (effective observations) differ from the summary-statistics path.
+        无法计算时返回 None。
         """
-        if ic_overlap_periods is None:
-            return _ic_two_sided_pvalue(
-                float(f["ic_mean"]), float(f["ic_std"]), int(f["n_observations"])
+        if ic_overlap_periods is not None:
+            raise ValueError(
+                "internal error: HAC p-values are computed in "
+                "_apply_multiple_testing, not here"
             )
-        # 重叠场景：需要原始 IC 序列才能做 HAC 检验；记录里带 ic_series
-        # 时用它，否则退回正态近似（调用方无法凭空构造序列）。
-        series = f.get("ic_series")
-        if series is None:
-            return _ic_two_sided_pvalue(
-                float(f["ic_mean"]), float(f["ic_std"]), int(f["n_observations"])
-            )
-        res = newey_west_t_test(series, overlap_periods=ic_overlap_periods)
-        p = res.get("p_value")
-        if p is None or not np.isfinite(p):
-            return None
-        return float(p)
+        return _ic_two_sided_pvalue(
+            float(f["ic_mean"]), float(f["ic_std"]), int(f["n_observations"])
+        )
 
     def _apply_multiple_testing(
         self,
@@ -462,10 +530,43 @@ class ValidationGate:
         insufficient: list[Optional[str]] = []  # per-trial evidence reason
 
         for f, _verdict in zip(factors, verdicts):
-            problem = self._ic_evidence_problem(f)
+            problem = self._record_evidence_problem(f, ic_overlap_periods)
             if problem is not None:
                 insufficient.append(problem)
                 raw_p_by_pos.append(None)
+                continue
+            if ic_overlap_periods is not None:
+                # HAC path: the series is the evidence. The sample threshold
+                # uses the effective IC observations actually fed to HAC —
+                # the caller-claimed n_observations is not trusted.
+                series = np.asarray(f["ic_series"], dtype=float)
+                effective_n = int(len(series))
+                if effective_n < self.MIN_RELIABLE_OBSERVATIONS:
+                    insufficient.append(
+                        f"small sample (effective HAC observations n={effective_n} < "
+                        f"{self.MIN_RELIABLE_OBSERVATIONS}) — threshold uses the "
+                        "IC series fed to HAC, not the claimed n_observations"
+                    )
+                    raw_p_by_pos.append(None)
+                    continue
+                try:
+                    res = newey_west_t_test(
+                        series, overlap_periods=ic_overlap_periods
+                    )
+                except (ValueError, TypeError) as exc:
+                    # A single bad series must not interrupt legal batch mates.
+                    insufficient.append(f"HAC test rejected the series: {exc}")
+                    raw_p_by_pos.append(None)
+                    continue
+                p = res.get("p_value")
+                if p is None or not np.isfinite(p):
+                    insufficient.append(
+                        res.get("error") or "HAC p-value unavailable"
+                    )
+                    raw_p_by_pos.append(None)
+                    continue
+                insufficient.append(None)
+                raw_p_by_pos.append(float(p))
                 continue
             n_obs = int(f["n_observations"])
             ic_std = float(f["ic_std"])

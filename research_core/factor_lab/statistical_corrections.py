@@ -115,6 +115,13 @@ def newey_west_t_test(
 ) -> dict[str, Any]:
     """Newey-West HAR t 检验（H0: 均值 = 0），支持重叠前向收益修正。
 
+    输入契约（违反结构契约时抛 ValueError，证据问题时返回 error 说明）：
+    - values 必须是一维数值序列，按时间顺序；
+    - overlap_periods 必须为正整数持有期 h（0、负数、非整数均拒绝）；
+    - 序列含非有限值（缺失日期/无效观测）时不做检验：本函数不压缩缺失期
+      后仍按原交易日历报告滞后——请先把序列对齐到有效观测窗口（连续无
+      缺失）再调用。滞后一律按"有效观测个数"计。
+
     Args:
         values: IC 序列（或其他待检验均值的时间序列），按时间顺序。
         lags: 显式 Bartlett 带宽；None 用 LLSW 规则。
@@ -123,11 +130,50 @@ def newey_west_t_test(
             省略时对重叠序列的检验尺寸偏大 2-7 倍。
 
     Returns:
-        dict: mean / se / t_stat / p_value / lags / n / significant(0.05)。
-        样本过短 (n<3) 或标准误退化时返回 NaN 并带 error 说明。
+        dict: mean / se / t_stat / p_value / lags / n / dof /
+        significant(0.05)。p_value 保留浮点全精度（舍入仅限展示层），
+        供下游多重检验校正直接使用。样本过短 (n<3)、完全常量序列或标准误
+        退化时返回 NaN 并带 error 说明，significant 恒为 False。
     """
-    arr = np.asarray(values, dtype=float)
-    arr = arr[np.isfinite(arr)]
+    arr_raw = np.asarray(values)
+    if arr_raw.ndim != 1:
+        raise ValueError(
+            f"values 必须是一维序列，得到 shape {arr_raw.shape}"
+        )
+    try:
+        arr_raw = arr_raw.astype(float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"values 必须可转换为数值数组: {exc}") from exc
+
+    if overlap_periods is not None:
+        if (
+            isinstance(overlap_periods, bool)
+            or not isinstance(overlap_periods, (int, np.integer, float, np.floating))
+            or not np.isfinite(overlap_periods)
+            or float(overlap_periods) != int(overlap_periods)
+            or int(overlap_periods) < 1
+        ):
+            raise ValueError(
+                f"overlap_periods 必须为正整数持有期 h，得到 {overlap_periods!r}"
+            )
+        overlap_periods = int(overlap_periods)
+
+    # 缺失日期契约：不压缩非有限值后冒称原交易日历的滞后。
+    finite_mask = np.isfinite(arr_raw)
+    if not finite_mask.all():
+        n_bad = int((~finite_mask).sum())
+        return {
+            "mean": float("nan"), "se": float("nan"),
+            "t_stat": float("nan"), "p_value": float("nan"),
+            "lags": 0, "n": len(arr_raw), "significant": False,
+            "error": (
+                f"序列含 {n_bad} 个非有限值（缺失/无效观测）：HAC 检验不压缩"
+                "缺失期后仍按原交易日历报告滞后——请先把序列对齐到有效观测"
+                "窗口（连续无缺失）再检验"
+            ),
+        }
+
+    arr = arr_raw
     n = len(arr)
 
     if n < 3:
@@ -136,6 +182,16 @@ def newey_west_t_test(
             "t_stat": float("nan"), "p_value": float("nan"),
             "lags": 0, "n": n, "significant": False,
             "error": f"样本过短 (n={n} < 3)，无法做 HAC 检验",
+        }
+
+    # 完全常量序列：极差恰为 0（对浮点均值舍入造成的伪变异免疫），
+    # 按文档返回退化、不可判显著，绝不让浮点噪声制造显著性。
+    if np.ptp(arr) == 0.0:
+        return {
+            "mean": float(arr[0]), "se": 0.0,
+            "t_stat": float("nan"), "p_value": float("nan"),
+            "lags": 0, "n": n, "significant": False,
+            "error": "标准误退化为 0（完全常量序列）：不可判显著",
         }
 
     L = _resolve_lags(n, lags, overlap_periods)
@@ -165,12 +221,15 @@ def newey_west_t_test(
         p = 2.0 * _stats.t.sf(abs(t_stat), df=dof)
 
     return {
-        "mean": round(float(np.mean(arr)), 8),
-        "se": round(se, 8),
-        "t_stat": round(t_stat, 6),
-        "p_value": round(float(p), 8),
+        # 数值结果保留浮点全精度，舍入仅限展示层。
+        "mean": float(np.mean(arr)),
+        "se": float(se),
+        "t_stat": float(t_stat),
+        # 浮点全精度 p 值：下游 BHY 校正直接消费。
+        "p_value": float(p),
         "lags": L,
         "n": n,
+        "dof": float(dof),
         "overlap_periods": overlap_periods,
         "significant": bool(p < 0.05),
     }
@@ -195,6 +254,9 @@ def bhy_multiple_testing_correction(
     拒绝规则：排序后 p_(k) ≤ k/(m·c(m))·fdr 时，拒绝所有 k ≤ k_max。
     调整 p 值：p_adj_(k) = min_{j≥k} (m·c(m)/j)·p_(j)，截断到 1。
 
+    输入校验：p 值必须为 [0,1] 内的有限数值，越界或非有限值直接拒绝
+    （不产生任何显著判定）；n_tests 必须为正整数家族大小。
+
     Args:
         pvalues: {因子名: 原始 p 值}，须来自同一检验族（如全部是 IC p 值）。
         fdr: 目标错误发现率，默认 0.05。
@@ -203,13 +265,39 @@ def bhy_multiple_testing_correction(
             不拒绝。None 时 m = len(pvalues)。
 
     Returns:
-        dict: method / n_total / n_significant / fdr /
-        adjusted_pvalues / significant。
+        dict: method / n_total(声明家族大小 m) / n_submitted(实际提交数) /
+        n_significant / fdr / correction_factor_c_m / adjusted_pvalues /
+        significant。空提交但显式声明非空家族时返回审计结果（无任何显著
+        判定）。
     """
     names = list(pvalues.keys())
-    raw = np.array([float(pvalues[k]) for k in names], dtype=float)
+    raw_list = []
+    for k in names:
+        try:
+            fv = float(pvalues[k])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"p 值必须为 [0,1] 内的有限数值，拒绝 {k!r}={pvalues[k]!r}"
+            ) from exc
+        if not np.isfinite(fv) or fv < 0.0 or fv > 1.0:
+            raise ValueError(
+                f"p 值必须为 [0,1] 内的有限值，拒绝 {k!r}={pvalues[k]!r}"
+            )
+        raw_list.append(fv)
+    raw = np.array(raw_list, dtype=float)
 
-    m = n_tests if n_tests is not None else len(raw)
+    if n_tests is not None:
+        if (
+            isinstance(n_tests, bool)
+            or not isinstance(n_tests, (int, np.integer, float, np.floating))
+            or not np.isfinite(n_tests)
+            or float(n_tests) != int(n_tests)
+            or int(n_tests) < 1
+        ):
+            raise ValueError(f"n_tests 必须为正整数家族大小，得到 {n_tests!r}")
+        m = int(n_tests)
+    else:
+        m = len(raw)
     if m < len(raw):
         raise ValueError(f"n_tests ({m}) 不能小于提交的 p 值个数 ({len(raw)})")
     if not (0 < fdr < 1):
@@ -219,10 +307,17 @@ def bhy_multiple_testing_correction(
     c_m = float(np.sum(1.0 / np.arange(1, m + 1))) if m > 0 else 1.0
 
     if n == 0:
-        return {
-            "method": "bhy", "n_total": 0, "n_significant": 0,
-            "fdr": fdr, "adjusted_pvalues": {}, "significant": {},
+        result = {
+            "method": "bhy", "n_total": m, "n_submitted": 0,
+            "n_significant": 0, "fdr": fdr,
+            "adjusted_pvalues": {}, "significant": {},
         }
+        if m > 0:
+            result["audit_note"] = (
+                f"空提交但声明了大小为 {m} 的家族：未提交的候选隐式不拒绝，"
+                "不构成任何显著判定"
+            )
+        return result
 
     order = np.argsort(raw)
     sorted_p = raw[order]
@@ -248,11 +343,13 @@ def bhy_multiple_testing_correction(
 
     return {
         "method": "bhy",
-        "n_total": n,
+        "n_total": m,
+        "n_submitted": n,
         "n_significant": int(reject.sum()),
         "fdr": fdr,
         "correction_factor_c_m": round(c_m, 6),
-        "adjusted_pvalues": {k: round(float(a), 8) for k, a in zip(names, adjusted)},
+        # 调整 p 值保留浮点全精度，舍入仅限展示层。
+        "adjusted_pvalues": {k: float(a) for k, a in zip(names, adjusted)},
         "significant": {k: bool(r) for k, r in zip(names, reject)},
     }
 
@@ -269,24 +366,34 @@ def stambaugh_flag(
 ) -> dict[str, Any]:
     """预测回归的 Stambaugh (1999) 偏误检查与 Amihud-Hurvich (2004) 修正。
 
+    输入约定（一行 = 同一经济期间）：y 与 x 等长，y[t] 是在 t 期已观察
+    预测量 x[t] 之后实现的下一期收益（已前移标签 y[t] = return[t+1]）。
+    若调用方持有的是两个同期观测 (return[t], x[t])，请先自行把 y 前移一
+    期再调用——本函数按此约定把预测回归、创新相关和增广回归对齐到同一
+    经济期间，不做隐式移位。
+
     场景：用持续变量（估值、股息率等）预测收益时，OLS β 的偏误由
     持久性 φ 与创新相关 ρ 的乘积驱动——ADF 只能看 φ，看不出 ρ，
     所以单靠平稳性筛查发现不了这个坑。
 
     步骤（AH 2004 增广回归）：
       1. 对 x 拟合 AR(1)，偏误修正 φ̂_c = φ̂ + (1+3φ̂)/n + 3(1+3φ̂)/n²；
-      2. 构造修正创新代理 v̂_c = x - θ̂_c - φ̂_c·x_{t-1}；
-      3. y 对 [1, x, v̂_c] 回归，x 的系数即降偏 β̂_c。
+      2. 构造修正创新代理 v̂_c[t] = x[t+1] - θ̂_c - φ̂_c·x[t]（期间 t 的
+          回归元创新，t = 0..n-2）；
+      3. y[:-1] 对 [1, x[:-1], v̂_c] 回归（y[t] 与 x[t]、v̂_c[t] 配对），
+          x 的系数即降偏 β̂_c。
 
     Args:
-        y: 被预测序列（如未来收益），时间顺序。
-        x: 预测元（如因子值、估值），与 y 对齐。
+        y: 被预测序列（已前移的下一期收益），与 x 等长、时间对齐。
+        x: 预测元（如因子值、估值），在 t 期已观察。
         adf_p_threshold: ADF p 值超过该阈值视为单位根嫌疑。
 
     Returns:
-        dict: beta_ols / beta_corrected / stambaugh_bias_estimate /
-        bias_channel(|ρ̂·φ̂|) / persistent(布尔标记) / adf_pvalue /
-        n / warning(中文说明)。
+        dict: beta_ols(与增广回归同一有效区间 t=0..n-2) / beta_ols_full
+        (全样本参考) / beta_corrected / stambaugh_bias_estimate(同一区间
+        相减，不含换样本效应) / bias_channel(|ρ̂·φ̂|) / persistent(布尔
+        标记) / adf_pvalue / n / warning(中文说明)。回归元或其创新代理
+        无变异（退化回归）时斜率与降偏斜率返回 NaN，不输出可解释数值。
 
     持久性判定阈值（满足任一即标记）：偏误通道 |ρ̂·φ̂| > 0.5、
     AR(1) 系数 φ̂ ≥ 0.9、或 ADF p 值超过 adf_p_threshold（statsmodels
@@ -296,24 +403,27 @@ def stambaugh_flag(
 
     y_arr = np.asarray(y, dtype=float)
     x_arr = np.asarray(x, dtype=float)
+    if y_arr.ndim != 1 or x_arr.ndim != 1:
+        raise ValueError("y 与 x 必须是一维序列")
+    if len(y_arr) != len(x_arr):
+        raise ValueError(
+            f"y 与 x 必须等长且时间对齐，得到 len(y)={len(y_arr)}, "
+            f"len(x)={len(x_arr)}"
+        )
     mask = np.isfinite(y_arr) & np.isfinite(x_arr)
     y_arr, x_arr = y_arr[mask], x_arr[mask]
     n = len(x_arr)
 
     if n < 10:
         return {
-            "beta_ols": float("nan"), "beta_corrected": float("nan"),
+            "beta_ols": float("nan"), "beta_ols_full": float("nan"),
+            "beta_corrected": float("nan"),
             "stambaugh_bias_estimate": float("nan"), "bias_channel": float("nan"),
             "persistent": False, "adf_pvalue": float("nan"),
             "n": n, "warning": f"样本过短 (n={n} < 10)，无法评估 Stambaugh 偏误",
         }
 
-    # OLS 基准
-    X_ols = np.column_stack([np.ones(n), x_arr])
-    coef_ols, *_ = np.linalg.lstsq(X_ols, y_arr, rcond=None)
-    beta_ols = float(coef_ols[1])
-
-    # AR(1) on x
+    # AR(1) on x：dx[t] = x[t+1] - x[t] 对 dx_lag[t] = x[t] 回归
     dx, dx_lag = x_arr[1:], x_arr[:-1]
     phi_hat = float(np.dot(dx - dx.mean(), dx_lag - dx_lag.mean()) /
                     max(np.dot(dx_lag - dx_lag.mean(), dx_lag - dx_lag.mean()), 1e-12))
@@ -322,30 +432,56 @@ def stambaugh_flag(
     # ADF 检验（无趋势、滞后 1）——用 statsmodels 若可用，否则近似
     try:
         from statsmodels.tsa.stattools import adfuller
-        adf_p = float(adfuller(x_arr, maxlag=1, regression="c")[1])
+        adf_p = float(adfuller(x_arr, maxlag=1, regression="c", result_object=False)[1])
     except Exception:
         adf_p = float("nan")
 
     # Amihud-Hurvich 偏误修正系数
     phi_c = phi_hat + (1 + 3 * phi_hat) / n + 3 * (1 + 3 * phi_hat) / n**2
     theta_c = dx.mean() - phi_c * dx_lag.mean()
-    v_c = dx - theta_c - phi_c * dx_lag  # 修正创新代理（长度 n-1）
+    v_c = dx - theta_c - phi_c * dx_lag  # 期间 t 的回归元创新代理（长度 n-1）
 
-    # 增广回归：y[1:] 对 [1, x[1:], v_c]
-    y_aug = y_arr[1:]
-    X_aug = np.column_stack([np.ones(n - 1), x_arr[1:], v_c])
+    # 退化回归：回归元或其创新代理无变异（常量）→ 斜率与降偏斜率不可解释
+    if np.ptp(x_arr) == 0.0 or np.ptp(v_c) == 0.0:
+        return {
+            "beta_ols": float("nan"), "beta_ols_full": float("nan"),
+            "beta_corrected": float("nan"),
+            "stambaugh_bias_estimate": float("nan"),
+            "bias_channel": float("nan"), "rho_hat": float("nan"),
+            "phi_hat": round(phi_hat, 6),
+            "persistent": False,
+            "adf_pvalue": round(adf_p, 6) if np.isfinite(adf_p) else None,
+            "n": n,
+            "warning": (
+                "退化回归：回归元或其创新代理无变异（常量），OLS 斜率与"
+                "降偏斜率均不可解释，不输出数值"
+            ),
+        }
+
+    # OLS 基准：与增广回归同一有效区间（t = 0..n-2，y[t] 配 x[t]），
+    # 避免把换样本的变化当成偏误；另报全样本 OLS 供参考。
+    y_eff = y_arr[:-1]
+    x_eff = x_arr[:-1]
+    X_ols = np.column_stack([np.ones(n - 1), x_eff])
+    coef_ols, *_ = np.linalg.lstsq(X_ols, y_eff, rcond=None)
+    beta_ols = float(coef_ols[1])
+    X_full = np.column_stack([np.ones(n), x_arr])
+    coef_full, *_ = np.linalg.lstsq(X_full, y_arr, rcond=None)
+    beta_ols_full = float(coef_full[1])
+
+    # 增广回归：y[t] 与 x[t]、v_c[t] 配对（同一经济期间 t）
+    y_aug = y_eff
+    X_aug = np.column_stack([np.ones(n - 1), x_eff, v_c])
     coef_aug, *_ = np.linalg.lstsq(X_aug, y_aug, rcond=None)
     beta_corrected = float(coef_aug[1])
 
-    # 偏误通道：|ρ̂ · φ̂|，ρ̂ 为 y 的创新项与回归元创新项的相关。
-    # 用 y 的残差（对 x 回归后的余项）与 v̂_c 的相关近似 ρ̂：增广回归会把
+    # 偏误通道：|ρ̂ · φ̂|，ρ̂ 为 y 的预测误差与回归元创新项（同一期间）
+    # 的相关。用 y 对 [1, x] 回归后的余项近似预测误差：增广回归会把
     # v_c 的载荷吸收进系数，直接用增广残差会低估 ρ̂，所以先对 [1,x] 回归。
-    X_base = np.column_stack([np.ones(n - 1), x_arr[1:]])
+    X_base = np.column_stack([np.ones(n - 1), x_eff])
     coef_base, *_ = np.linalg.lstsq(X_base, y_aug, rcond=None)
     e_y = y_aug - X_base @ coef_base
-    v_std = np.std(v_c, ddof=1)
-    e_std = np.std(e_y, ddof=1)
-    if v_std > 1e-12 and e_std > 1e-12:
+    if np.ptp(v_c) > 0 and np.ptp(e_y) > 0:
         rho_hat = float(np.corrcoef(e_y, v_c)[0, 1])
     else:
         rho_hat = 0.0
@@ -366,12 +502,14 @@ def stambaugh_flag(
         )
 
     return {
-        "beta_ols": round(beta_ols, 8),
-        "beta_corrected": round(beta_corrected, 8),
-        "stambaugh_bias_estimate": round(beta_ols - beta_corrected, 8),
-        "bias_channel": round(bias_channel, 6),
-        "rho_hat": round(rho_hat, 6),
-        "phi_hat": round(phi_hat, 6),
+        # 数值结果保留浮点全精度，舍入仅限展示层。
+        "beta_ols": float(beta_ols),
+        "beta_ols_full": float(beta_ols_full),
+        "beta_corrected": float(beta_corrected),
+        "stambaugh_bias_estimate": float(beta_ols - beta_corrected),
+        "bias_channel": float(bias_channel),
+        "rho_hat": float(rho_hat),
+        "phi_hat": float(phi_hat),
         "persistent": bool(persistent),
         "adf_pvalue": round(adf_p, 6) if np.isfinite(adf_p) else None,
         "n": n,
