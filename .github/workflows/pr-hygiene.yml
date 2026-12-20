@@ -1,7 +1,10 @@
 name: PR Hygiene
 
 on:
-  pull_request: {}
+  # Full-path trigger (no path filter) so every PR is checked; `edited`
+  # re-runs the check when the PR body is updated after opening.
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 permissions:
@@ -72,91 +75,9 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          python - <<'PY'
-          import os
-          import sys
-
-          body = os.environ.get("PR_BODY", "") or ""
-          required_sections = [
-              "# Summary",
-              "# AI Assistance Record",
-              "# Prompt / Instruction Record",
-              "# Validation Evidence",
-              "# Risk Checklist",
-              "# Reviewer Focus",
-          ]
-          missing = [item for item in required_sections if item not in body]
-          placeholder_hits = [
-              "List files, functions, or code blocks that were primarily written or heavily modified by AI.",
-              "Paste the exact commands you ran and the key output.",
-              "List anything you did not run, did not check, or are not confident about.",
-          ]
-          unresolved = [item for item in placeholder_hits if item in body]
-
-          def section_content(full_body, heading):
-              # Return the text between this heading and the next top-level heading.
-              idx = full_body.find(heading)
-              if idx < 0:
-                  return ""
-              rest = full_body[idx + len(heading):]
-              lines = rest.splitlines()
-              collected = []
-              for line in lines:
-                  if line.startswith("# "):
-                      break
-                  collected.append(line)
-              return "\n".join(collected)
-
-          template_lines = {
-              "- What does this PR change?",
-              "- Why is this change needed?",
-              "- Which files/modules are the main review targets?",
-          }
-
-          def strip_template(section_text, template_items):
-              kept = []
-              for line in section_text.splitlines():
-                  if line.strip() in template_items or line.strip() == "":
-                      continue
-                  kept.append(line.strip())
-              return kept
-
-          problems = []
-          if missing:
-              problems.append("Missing required PR template sections:")
-              problems.extend(f" - {item}" for item in missing)
-          if unresolved:
-              problems.append("PR body still contains placeholder text:")
-              problems.extend(f" - {item}" for item in unresolved)
-
-          summary_lines = strip_template(section_content(body, "# Summary"), template_lines)
-          if not summary_lines:
-              problems.append(
-                  "# Summary has no real content: answer the three questions in your own words "
-                  "(what changed, why, main review targets)."
-              )
-
-          validation_section = section_content(body, "# Validation Evidence")
-          if "```" in validation_section:
-              blocks = validation_section.split("```")
-              inner = blocks[1] if len(blocks) > 1 else ""
-              inner_lines = [ln.strip() for ln in inner.splitlines() if ln.strip()]
-              if not inner_lines:
-                  problems.append(
-                      "# Validation Evidence command block is empty: paste the exact commands you ran and key output."
-                  )
-          else:
-              problems.append(
-                  "# Validation Evidence is missing its command block: paste the exact commands you ran and key output."
-              )
-
-          if problems:
-              print("PR body completeness check failed:")
-              for item in problems:
-                  print(f" - {item}" if not item.startswith(("Missing", "PR body", "#")) else item)
-              sys.exit(1)
-          print("PR body completeness check passed.")
-          PY
+          # The parser lives in scripts/pr_body_check.py so tests exercise the
+          # exact same code path CI executes (see tests/test_pr_body_check.py).
+          python scripts/pr_body_check.py
 
       - name: Compile changed Python files
         shell: bash
