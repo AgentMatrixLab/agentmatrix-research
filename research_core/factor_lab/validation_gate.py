@@ -322,7 +322,12 @@ class ValidationGate:
                 正态近似 p——不把未经修正的结果标作已修正。样本门槛以
                 用于 HAC 的有效 IC 观测个数为准，不信任外部声称的
                 ``n_observations``。None 时保持普通正态近似 p 值，存量
-                行为不变。必须为正整数，否则拒绝该参数组合。
+                行为不变。必须为正整数，否则拒绝该参数组合。只传
+                ``ic_overlap_periods`` 而不启用 ``multiple_testing`` 时
+                明确拒绝该参数组合（HAC p 值没有消费出口，不允许静默
+                退回旧评分）。HAC 路径中基础评分所需字段（ic_mean/ic_ir）
+                缺失或非法的记录只拒绝该条（不虚构 0 分），仍计入试验
+                分母。
         """
         if ic_overlap_periods is not None:
             if (
@@ -339,6 +344,19 @@ class ValidationGate:
                     f"period h, got {ic_overlap_periods!r}"
                 )
             ic_overlap_periods = int(ic_overlap_periods)
+
+        if ic_overlap_periods is not None and multiple_testing is None:
+            # overlap-only combination: HAC p-values only feed the corrected
+            # IC-significance gate, so running them with correction disabled
+            # would silently fall back to the legacy summary-statistics
+            # scoring — an uncorrected result reported as if the overlap
+            # correction applied. Reject the combination explicitly instead.
+            raise ValueError(
+                "ic_overlap_periods requires multiple_testing to be enabled "
+                "('fdr_bh', 'bonferroni' or 'bhy'): without a correction "
+                "method the HAC p-value has nowhere to be consumed and the "
+                "batch would silently fall back to uncorrected scoring"
+            )
 
         results: list[GateVerdict] = []
         # When correction is enabled, per-record IC evidence is validated
@@ -431,13 +449,44 @@ class ValidationGate:
 
         HAC path (``ic_overlap_periods`` set): the raw ``ic_series`` is the
         evidence — claimed summary statistics (``n_observations`` included)
-        are not trusted. Legacy path: summary-statistics validation.
+        are not trusted. Base-scoring fields (``ic_mean``/``ic_ir``) are
+        still required: a record without them cannot be scored without
+        fabricated zeros, so it is rejected individually while staying in
+        the trial denominator. Legacy path: summary-statistics validation.
         """
         if ic_overlap_periods is not None:
-            return self._hac_series_problem(
+            series_problem = self._hac_series_problem(
                 f.get("ic_series"), ic_overlap_periods
             )
+            if series_problem is not None:
+                return series_problem
+            return self._base_scoring_fields_problem(f)
         return self._ic_evidence_problem(f)
+
+    @staticmethod
+    def _base_scoring_fields_problem(f: dict[str, Any]) -> Optional[str]:
+        """Return a reason string when base-scoring fields are missing.
+
+        The HAC path computes p-values from the raw series, but the base
+        gates still need ``ic_mean`` and ``ic_ir``. A record missing them
+        is rejected without fabricated zeros; the batch-level trial
+        denominator is unaffected (the record stays in the family).
+        """
+        missing = [
+            name
+            for name in ("ic_mean", "ic_ir")
+            if not isinstance(f.get(name), (int, float, np.integer, np.floating))
+            or isinstance(f.get(name), bool)
+            or not np.isfinite(f.get(name))
+        ]
+        if not missing:
+            return None
+        return (
+            "base scoring fields missing or non-finite: "
+            + ", ".join(f"{name}={f.get(name)!r}" for name in missing)
+            + " — the record is rejected without fabricated zeros and stays "
+            "in the trial denominator"
+        )
 
     @staticmethod
     def _hac_series_problem(

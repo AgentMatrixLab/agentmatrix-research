@@ -248,3 +248,121 @@ class TestBatchEvaluateNewOptions:
                     [_factor("a", 0.05, 0.1, 50)],
                     multiple_testing="bhy", ic_overlap_periods=bad,
                 )
+
+
+class TestOverlapOnlyCombination:
+    def test_overlap_only_rejected_not_silent_legacy(self):
+        """只传 ic_overlap_periods 而不启用 multiple_testing：明确拒绝，
+        不静默走旧评分。"""
+        gate = ValidationGate()
+        with pytest.raises(ValueError, match="ic_overlap_periods requires"):
+            gate.batch_evaluate(
+                [_factor("a", 0.05, 0.1, 50)], ic_overlap_periods=21
+            )
+
+    def test_overlap_with_correction_still_accepted(self):
+        """对照：overlap + 修正方法组合仍被接受。"""
+        gate = ValidationGate()
+        ic_series = np.convolve(
+            RNG.normal(0, 0.01, 300 + 21), np.ones(21), mode="valid"
+        ) * 2.0
+        f = _factor(
+            "monthly", float(np.mean(ic_series)), float(np.std(ic_series, ddof=1)),
+            len(ic_series), ic_series=ic_series,
+        )
+        verdicts = gate.batch_evaluate(
+            [dict(f)], multiple_testing="bhy", ic_overlap_periods=21
+        )
+        assert len(verdicts) == 1
+        assert "ic_significance_corrected" in verdicts[0].gates
+
+
+class TestHacPathBaseScoringFields:
+    """HAC 路径：基础评分字段缺失时只拒绝该条，保留试验分母。"""
+
+    def _good_series(self, seed=20261221):
+        rng = np.random.default_rng(seed)
+        series = np.convolve(
+            rng.normal(0, 0.01, 252 + 21), np.ones(21), mode="valid"
+        ) * 2.0 + 0.1
+        return series
+
+    def _good_record(self, name="good", series=None):
+        series = self._good_series() if series is None else series
+        return {
+            "name": name,
+            "ic_mean": float(np.mean(series)),
+            "ic_std": float(np.std(series, ddof=1)),
+            "ic_ir": 2.0,
+            "n_observations": len(series),
+            "ic_series": series,
+        }
+
+    def test_missing_base_fields_rejects_record_without_fabricated_zero(self):
+        gate = ValidationGate()
+        bad = {"name": "no_base", "ic_series": self._good_series()}
+        r = gate.batch_evaluate(
+            [dict(bad)], multiple_testing="bhy", ic_overlap_periods=21
+        )
+        assert r[0].passed is False
+        # 不虚构 0 分：verdict 不携带伪造的 ic_mean=0
+        assert r[0].ic_mean is None
+        assert any(
+            "base scoring fields missing" in reason for reason in r[0].fail_reasons
+        )
+        assert r[0].gates["ic_significance_corrected"] is False
+
+    def test_missing_base_fields_keep_trial_denominator(self):
+        """坏记录仍在分母：合法同伴的校正 m 不缩小。"""
+        gate = ValidationGate()
+        good = self._good_record("good")
+        bad = {"name": "no_base", "ic_series": self._good_series(seed=99)}
+        verdicts = gate.batch_evaluate(
+            [dict(good), dict(bad)],
+            multiple_testing="bhy", ic_overlap_periods=21,
+        )
+        by_name = {v.factor_name: v for v in verdicts}
+        assert by_name["no_base"].passed is False
+        assert by_name["good"].passed is True
+        # 分母 m=2：缺基础字段的记录未被剔除出家族
+        assert any("m=2" in r for r in by_name["good"].pass_reasons)
+
+    def test_order_invariance_good_bad_both_orders(self):
+        """好坏记录交换顺序（好在前/坏在前）均能正确返回，结果与顺序无关。"""
+        gate = ValidationGate()
+        good = self._good_record("good")
+        bad = {"name": "no_base", "ic_series": self._good_series(seed=99)}
+
+        r_good_first = gate.batch_evaluate(
+            [dict(good), dict(bad)],
+            multiple_testing="bhy", ic_overlap_periods=21,
+        )
+        r_bad_first = gate.batch_evaluate(
+            [dict(bad), dict(good)],
+            multiple_testing="bhy", ic_overlap_periods=21,
+        )
+        by_name_gf = {v.factor_name: v for v in r_good_first}
+        by_name_bf = {v.factor_name: v for v in r_bad_first}
+        assert by_name_gf["good"].passed == by_name_bf["good"].passed is True
+        assert by_name_gf["no_base"].passed == by_name_bf["no_base"].passed is False
+        # 顺序不影响好记录的校正结论与理由
+        assert (
+            by_name_gf["good"].gates["ic_significance_corrected"]
+            == by_name_bf["good"].gates["ic_significance_corrected"]
+        )
+        assert (
+            by_name_gf["good"].pass_reasons == by_name_bf["good"].pass_reasons
+        )
+
+    def test_nonfinite_base_fields_rejected(self):
+        """ic_mean=NaN / ic_ir=None 同样只拒绝该条。"""
+        gate = ValidationGate()
+        rec = self._good_record("bad_mean")
+        rec["ic_mean"] = float("nan")
+        r = gate.batch_evaluate(
+            [dict(rec)], multiple_testing="bhy", ic_overlap_periods=21
+        )
+        assert r[0].passed is False
+        assert any(
+            "base scoring fields missing" in reason for reason in r[0].fail_reasons
+        )

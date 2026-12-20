@@ -429,10 +429,12 @@ def stambaugh_flag(
                     max(np.dot(dx_lag - dx_lag.mean(), dx_lag - dx_lag.mean()), 1e-12))
     theta_hat = dx.mean() - phi_hat * dx_lag.mean()
 
-    # ADF 检验（无趋势、滞后 1）——用 statsmodels 若可用，否则近似
+    # ADF 检验（无趋势、滞后 1）——兼容调用：adfuller 没有 result_object
+    # 参数（传入会 TypeError，导致静默退回 NaN）；autolag=None 固定滞后 1，
+    # 各版本均返回 (adf, pvalue, usedlag, nobs, critvalues)，p 值在下标 1。
     try:
         from statsmodels.tsa.stattools import adfuller
-        adf_p = float(adfuller(x_arr, maxlag=1, regression="c", result_object=False)[1])
+        adf_p = float(adfuller(x_arr, maxlag=1, regression="c", autolag=None)[1])
     except Exception:
         adf_p = float("nan")
 

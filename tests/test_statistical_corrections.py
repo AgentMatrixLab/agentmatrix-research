@@ -462,3 +462,45 @@ class TestStambaugh:
         y[20] = np.nan
         res = stambaugh_flag(y, x)
         assert res["n"] == 198
+
+
+class TestAdfCompatibleCall:
+    """ADF 兼容调用：adfuller 无 result_object 参数，旧写法必然 TypeError
+    被静默吞掉退回 NaN。修后用 autolag=None 的兼容调用，并在安装了
+    statsmodels 的环境中与直接调用对账（数值一致）。"""
+
+    def test_adf_pvalue_matches_direct_call(self):
+        pytest.importorskip("statsmodels")
+        from statsmodels.tsa.stattools import adfuller
+
+        from research_core.factor_lab.statistical_corrections import stambaugh_flag
+
+        rng = np.random.default_rng(42)
+        x = rng.normal(0, 1, 300)
+        y = 0.02 * x + rng.normal(0, 1, 300)
+
+        res = stambaugh_flag(y, x)
+        direct_p = float(adfuller(x, maxlag=1, regression="c", autolag=None)[1])
+        # stambaugh_flag 对 adf_pvalue 保留 6 位展示精度
+        assert res["adf_pvalue"] == pytest.approx(round(direct_p, 6), abs=1e-12)
+        # 兼容调用确实生效：不再是静默 NaN
+        assert np.isfinite(res["adf_pvalue"])
+
+    def test_adf_pvalue_finite_on_persistent_series(self):
+        pytest.importorskip("statsmodels")
+        rng = np.random.default_rng(42)
+        e = rng.normal(0, 1, 1501)
+        x = np.empty(1501)
+        x[0] = 0.0
+        for t in range(1, 1501):
+            x[t] = 0.95 * x[t - 1] + e[t]
+        y = np.r_[0.0, 0.02 * x[1:] + rng.normal(0, 1, 1500)]
+        from research_core.factor_lab.statistical_corrections import stambaugh_flag
+
+        res = stambaugh_flag(y, x)
+        assert np.isfinite(res["adf_pvalue"])
+        # 与直接调用对账（同一序列、同一参数）
+        from statsmodels.tsa.stattools import adfuller
+
+        direct_p = float(adfuller(x, maxlag=1, regression="c", autolag=None)[1])
+        assert res["adf_pvalue"] == pytest.approx(round(direct_p, 6), abs=1e-12)
