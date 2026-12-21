@@ -113,11 +113,19 @@ def find_code_blocks(lines: list[str]) -> list[list[str]]:
     return blocks
 
 
+_VALIDATION_DETAILS_RE = re.compile(r"^Validation details\b", re.IGNORECASE)
+
+
 def check_body(body: str) -> list[str]:
     """Validate a PR body; return a list of problems (empty means pass)."""
     problems: list[str] = []
 
-    missing = [name for name in REQUIRED_SECTIONS if name not in body]
+    sections, unclosed_fence = parse_sections(body)
+
+    # Required sections are checked against the heading set returned by
+    # parse_sections, not by substring search over the raw body: a section
+    # only counts when it exists as an independent heading.
+    missing = [name for name in REQUIRED_SECTIONS if name not in sections]
     unresolved = [item for item in PLACEHOLDER_HITS if item in body]
 
     if missing:
@@ -127,7 +135,6 @@ def check_body(body: str) -> list[str]:
         problems.append("PR body still contains placeholder text:")
         problems.extend(f" - {item}" for item in unresolved)
 
-    sections, unclosed_fence = parse_sections(body)
     if unclosed_fence:
         problems.append(
             "PR body contains an unclosed code fence: close every ``` block "
@@ -149,17 +156,50 @@ def check_body(body: str) -> list[str]:
         )
 
     validation_lines = sections.get("Validation Evidence", [])
-    blocks = find_code_blocks(validation_lines)
-    if not blocks:
-        problems.append(
-            "# Validation Evidence is missing its command block: paste the exact commands you ran and key output."
+    label_idx = next(
+        (
+            i
+            for i, line in enumerate(validation_lines)
+            if _VALIDATION_DETAILS_RE.match(line.strip())
+        ),
+        None,
+    )
+    if label_idx is not None:
+        # Real template: the command block must be the one that immediately
+        # follows the "Validation details" label. A filled "Areas not
+        # validated" block further down must not satisfy this check.
+        rest = validation_lines[label_idx + 1 :]
+        first_content_idx = next(
+            (i for i, line in enumerate(rest) if line.strip()), None
         )
-    elif not any(
-        any(line.strip() for line in block) for block in blocks
-    ):
-        problems.append(
-            "# Validation Evidence command block is empty: paste the exact commands you ran and key output."
-        )
+        if (
+            first_content_idx is None
+            or not _FENCE_RE.match(rest[first_content_idx].strip())
+        ):
+            problems.append(
+                "# Validation Evidence is missing its `Validation details` "
+                "command block: paste the exact commands you ran and key output."
+            )
+        else:
+            blocks = find_code_blocks(rest[first_content_idx:])
+            block = blocks[0] if blocks else None
+            if block is None or not any(line.strip() for line in block):
+                problems.append(
+                    "# Validation Evidence `Validation details` command block "
+                    "is empty: paste the exact commands you ran and key output."
+                )
+    else:
+        blocks = find_code_blocks(validation_lines)
+        if not blocks:
+            problems.append(
+                "# Validation Evidence is missing its command block: paste the exact commands you ran and key output."
+            )
+        elif not any(
+            any(line.strip() for line in block) for block in blocks
+        ):
+            problems.append(
+                "# Validation Evidence command block is empty: paste the exact commands you ran and key output."
+            )
 
     return problems
 

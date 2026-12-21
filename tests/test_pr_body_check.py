@@ -179,3 +179,77 @@ class TestScriptEntryPoint:
     def test_main_skips_when_env_unset(self, monkeypatch):
         monkeypatch.delenv("PR_BODY", raising=False)
         assert pr_body_check.main() == 2
+
+
+_TEMPLATE_PATH = REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
+
+
+def _filled_template_body() -> str:
+    """Load the real PR template and fill every placeholder with real content."""
+    body = _TEMPLATE_PATH.read_text(encoding="utf-8")
+    body = body.replace(
+        "- What does this PR change?",
+        "- What does this PR change?\n"
+        "Scope the Validation Evidence check to the `Validation details` command block.",
+    )
+    body = body.replace(
+        "- Why is this change needed?",
+        "- Why is this change needed?\n"
+        "A filled `Areas not validated` block must not stand in for the required command block.",
+    )
+    body = body.replace(
+        "- Which files/modules are the main review targets?",
+        "- Which files/modules are the main review targets?\n"
+        "`scripts/pr_body_check.py` and `tests/test_pr_body_check.py`.",
+    )
+    body = body.replace(
+        "List files, functions, or code blocks that were primarily written or heavily modified by AI.",
+        "scripts/pr_body_check.py — scope the command-block check to the Validation details label.",
+    )
+    body = body.replace(
+        "Paste the exact commands you ran and the key output.\nDo not leave this block empty.",
+        "$ python -m pytest -q tests/test_pr_body_check.py\n"
+        "18 passed in 0.12s",
+    )
+    body = body.replace(
+        "List anything you did not run, did not check, or are not confident about.\nIf none, write \"none\".",
+        "none",
+    )
+    body = body.replace(
+        "Describe the specific risk and the exact verification you ran.",
+        "No factor or data-path behavior changed; only PR body validation scope. Verified with the end-to-end regressions in tests/test_pr_body_check.py.",
+    )
+    return body
+
+
+class TestEndToEndRealTemplate:
+    """End-to-end regressions driven by the real PR template file."""
+
+    def test_complete_template_with_nonempty_command_block_passes(self, monkeypatch):
+        body = _filled_template_body()
+        assert pr_body_check.check_body(body) == []
+        monkeypatch.setenv("PR_BODY", body)
+        assert pr_body_check.main() == 0
+
+    def test_missing_required_section_fails_end_to_end(self, monkeypatch):
+        body = _filled_template_body().split("# Reviewer Focus")[0]
+        problems = pr_body_check.check_body(body)
+        assert any("Missing required PR template sections" in item for item in problems)
+        assert any("- Reviewer Focus" in item for item in problems)
+        monkeypatch.setenv("PR_BODY", body)
+        assert pr_body_check.main() == 1
+
+    def test_areas_not_validated_cannot_substitute_for_validation_details(self, monkeypatch):
+        # Empty out the `Validation details` command block while the
+        # `Areas not validated` block stays filled: the check must fail.
+        body = _filled_template_body().replace(
+            "$ python -m pytest -q tests/test_pr_body_check.py\n"
+            "18 passed in 0.12s",
+            "",
+        )
+        problems = pr_body_check.check_body(body)
+        assert any(
+            "`Validation details` command block" in item for item in problems
+        )
+        monkeypatch.setenv("PR_BODY", body)
+        assert pr_body_check.main() == 1
