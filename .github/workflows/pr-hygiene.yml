@@ -1,18 +1,10 @@
 name: PR Hygiene
 
 on:
+  # Full-path trigger (no path filter) so every PR is checked; `edited`
+  # re-runs the check when the PR body is updated after opening.
   pull_request:
-    paths:
-      - ".github/**"
-      - "backend/**"
-      - "common/**"
-      - "contracts/**"
-      - "pages/**"
-      - "research_core/**"
-      - "scripts/**"
-      - "submissions/**"
-      - "tests/**"
-      - "README.md"
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
 
 permissions:
@@ -83,38 +75,9 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
-          python - <<'PY'
-          import os
-          import sys
-
-          body = os.environ.get("PR_BODY", "") or ""
-          required_sections = [
-              "# Summary",
-              "# AI Assistance Record",
-              "# Prompt / Instruction Record",
-              "# Validation Evidence",
-              "# Risk Checklist",
-              "# Reviewer Focus",
-          ]
-          missing = [item for item in required_sections if item not in body]
-          placeholder_hits = [
-              "List files, functions, or code blocks that were primarily written or heavily modified by AI.",
-              "Paste the exact commands you ran and the key output.",
-              "List anything you did not run, did not check, or are not confident about.",
-          ]
-          unresolved = [item for item in placeholder_hits if item in body]
-          if missing or unresolved:
-              if missing:
-                  print("Missing required PR template sections:")
-                  for item in missing:
-                      print(f" - {item}")
-              if unresolved:
-                  print("PR body still contains placeholder text:")
-                  for item in unresolved:
-                      print(f" - {item}")
-              sys.exit(1)
-          print("PR body completeness check passed.")
-          PY
+          # The parser lives in scripts/pr_body_check.py so tests exercise the
+          # exact same code path CI executes (see tests/test_pr_body_check.py).
+          python scripts/pr_body_check.py
 
       - name: Compile changed Python files
         shell: bash
