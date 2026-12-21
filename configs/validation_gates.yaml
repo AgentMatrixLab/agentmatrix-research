@@ -134,6 +134,12 @@ gates:
     minimum_annualized: 0.0
   dd_vol_ratio:
     maximum: 3.0
+  # Optional gate, OFF by default. Industry convention (Alphalens-style) treats
+  # ICIR as a standalone quality threshold; the frozen 8-gate stack does not, so
+  # enabling it changes the gate order/count and must be a deliberate config flip.
+  ic_ir:
+    enabled: false
+    minimum_abs_ic_ir: 0.30
 
 statistics:
   minimum_ic_cross_section: 20

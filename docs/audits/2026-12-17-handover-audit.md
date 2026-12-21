@@ -322,3 +322,22 @@ cross_check → deterministic_validation（事后独立重算哈希）
 - 指标（coverage 72,514）：`ic_mean -0.0138`、`rank_ic_mean -0.00169`、`icir -0.0595`、`positive_ic_ratio 0.4346`、`long_short_spread -0.00168`。
 - 独立复算（不经过 `factor_miner`，直接读 csv 逐日 spearman / 分组多空）：rank_ic `-0.001685`、多空 `-0.001683`，与工具输出**逐位一致**。
 - 结论：该因子（20 日均价/当日价的短期反转）在 CSI300 2024 年基本无效（IC 接近 0），但**链路是通的**——这是本仓第一条带真实数据、可复算、可定位到文件的因子评估产物。`runtime/qlib/backtests` 仍为空（真回测未跑）。
+
+### 2026-12-21 追加：L2 八道验证门首次在真实数据上跑通（上游 `64c063a` 基线）
+
+- 基线：为接住上游 12-17 的新历史，另开 worktree `C:\QuantResearch\am-upstream`（`origin/main` = `64c063a`，与本地 main 无共同祖先）；本节的 D1/D2/D13 修复 + 回归测试已 3-way 干净打到该基线上。
+- 新增脚本（均未改动既有 pipeline 代码）：
+  - `scripts/build_l2_inputs.py`：从本机 `data/qlib/cn_data` 造两份契约输入 → `runtime/l2/validation_panel.parquet`（483,903 行，2020-01-02..2026-08-31）+ sidecar，`runtime/l2/factor_values.parquet` + sidecar。
+  - `scripts/add_reversal_probe.py`：追加 `reversal_1m`（window 22，扰动变体 18/26）以同时验证"通过"路径。
+- 代理字段（**必须声明，否则读数会被高估**）：cn_data 无 `circulation_a / listed_date / de_listed_date / is_st / limit_up / limit_down`，本次用 qlib instrument 元数据 + `3% 日均换手` 假设反推流通股本；`close` 取 `$adjclose`（post-adjusted 代理）；`is_st` 全 False。→ 本轮结论只证明**管道通了、判据生效**，**不是**因子有效性结论。
+- 结果（`runtime/l2/batch_run_final/`，因子表 2,906,574 行 / 6 个 factor_name）：
+
+| factor_id | status | 失败门 | rank_ic(10d) | t | style_r2 | retention | net_annualized | dd_vol_ratio |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `mom_20d_close` | rejected | `rank_ic`, `cost_adjusted_return` | -0.00534 | -0.747 | 0.232 | 2.54 | -0.0389 | 1.62 |
+| `reversal_1m` | rejected | `rank_ic`, `cost_adjusted_return` | +0.01194 | +1.641 | 0.282 | 0.580 | -0.0923 | — |
+
+- 值得记的两点：①`reversal_1m` 的 |mean| 0.0119 已过 0.01 门槛，但 |t| 1.641 **差 0.009 未过 1.65** —— 说明这套门是"两个条件同时满足"的真门槛，不是摆设；②两条因子 `parameter_perturbation` 均 **passed**（有变体时按符号一致性判），与"缺变体记 unmeasured → not_passed"的裁定一致（本次已补全 window 16/24 与 18/26）。
+- 新增可选门（`ic_ir`，可配置、**默认关**）：`configs/validation_gates.yaml` 增 `gates.ic_ir: {enabled: false, minimum_abs_ic_ir: 0.30}`；`deterministic_validation.py` 在 enabled 时才把 `ic_ir` 追加到门序末尾，默认 8 道门顺序/数量不变。回归测试 `tests/test_optional_ic_ir_gate.py` 3 条（默认关 8 门 / 开时 9 门且 `ic_ir` 在末位 / 阈值设 999 必判 rejected）。开关实测：enabled=true 时两条因子均新增 `ic_ir` 失败（`ic_ir` 0.0554 / -0.0252，均 < 0.30），已复原为 `false`。
+- 测试：上游基线全量 `437 passed / 3 failed`（+3 相对本地 434），3 条失败仍是 `tests/test_backtest_jobs.py`，与改动前既有失败同一批。
+- 未做（明确留白）：`needs_human` 分支本轮未触发（两条都是 rejected，非 needs_human）；真回测 / 组合优化 / 有效因子 dashboard 归集仍未接。

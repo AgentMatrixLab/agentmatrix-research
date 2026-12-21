@@ -1008,7 +1008,20 @@ def validate_panel(
             perturbation_threshold,
         ),
     }
-    ordered_gates = [gates[name] for name in gate_config["order"]]
+    # Optional ICIR gate (config: gates.ic_ir.enabled). Off by default so the frozen
+    # 8-gate order/count is unchanged; when flipped on it is appended to the order.
+    ic_ir_config = gate_config.get("ic_ir") or {}
+    if bool(ic_ir_config.get("enabled", False)):
+        gates["ic_ir"] = _gate(
+            "ic_ir",
+            abs(primary_ic["ic_ir"]) >= float(ic_ir_config["minimum_abs_ic_ir"]),
+            {"ic_ir": primary_ic["ic_ir"], "horizon": primary_horizon},
+            ic_ir_config,
+        )
+    gate_order = list(gate_config["order"])
+    if "ic_ir" in gates and "ic_ir" not in gate_order:
+        gate_order.append("ic_ir")
+    ordered_gates = [gates[name] for name in gate_order]
     failed = [item for item in ordered_gates if not item["passed"]]
     status = "rejected" if failed else "validated"
     result = {
