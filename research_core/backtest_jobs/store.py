@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ class BacktestJobStore:
         return db
 
     def _init(self) -> None:
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS backtest_jobs (
                     job_id TEXT PRIMARY KEY,
@@ -47,7 +48,7 @@ class BacktestJobStore:
 
     def create(self, job_id: str, request: dict[str, Any]) -> dict[str, Any]:
         submitted = _now()
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute(
                 "INSERT INTO backtest_jobs(job_id,status,progress,request_json,submitted_at) VALUES(?,?,?,?,?)",
                 (job_id, "queued", 0, json.dumps(request, ensure_ascii=False), submitted),
@@ -55,19 +56,19 @@ class BacktestJobStore:
         return self.get(job_id)
 
     def get(self, job_id: str) -> dict[str, Any]:
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             row = db.execute("SELECT * FROM backtest_jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None:
             raise KeyError(job_id)
         return self._decode(row)
 
     def list(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             rows = db.execute("SELECT * FROM backtest_jobs ORDER BY submitted_at DESC LIMIT ?", (limit,)).fetchall()
         return [self._decode(row) for row in rows]
 
     def claim_next(self) -> dict[str, Any] | None:
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT job_id FROM backtest_jobs WHERE status='queued' ORDER BY submitted_at LIMIT 1").fetchone()
             if row is None:
@@ -86,7 +87,7 @@ class BacktestJobStore:
         values: dict[str, Any] = {"status": status, "progress": max(0, min(100, int(progress)))}
         values.update({key: value for key, value in fields.items() if key in allowed})
         assignments = ",".join(f"{key}=?" for key in values)
-        with self.connect() as db:
+        with closing(self.connect()) as db, db:
             db.execute(f"UPDATE backtest_jobs SET {assignments} WHERE job_id=?", (*values.values(), job_id))
         return self.get(job_id)
 
