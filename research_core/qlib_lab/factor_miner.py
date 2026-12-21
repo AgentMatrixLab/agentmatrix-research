@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from pandas import MultiIndex
 
 from common.paths import runtime_path
 from contracts.factor import FactorDefinition, FactorEvaluation, FactorMetric
@@ -25,8 +26,20 @@ def _factor_id(expression: str, name: str = "") -> str:
 
 
 def _ensure_multiindex(frame: pd.DataFrame) -> pd.DataFrame:
-    if isinstance(frame.index, pd.MultiIndex):
-        return frame
+    """Normalise the frame to a (datetime, instrument) index.
+
+    pyqlib 0.9.7 returns a MultiIndex ordered (instrument, datetime), while all
+    code below assumes level 0 = date and level 1 = instrument. Without this
+    reorder, per-date IC grouping and the per-instrument forward-return shift
+    both silently use the wrong axis (see audit D13).
+    """
+    if isinstance(frame.index, MultiIndex):
+        names = list(frame.index.names)
+        if names == ["datetime", "instrument"]:
+            return frame
+        if set(names) == {"datetime", "instrument"}:
+            return frame.reorder_levels(["datetime", "instrument"]).sort_index()
+        return frame.sort_index()
     if {"datetime", "instrument"}.issubset(frame.columns):
         return frame.set_index(["datetime", "instrument"]).sort_index()
     raise ValueError("Expected qlib data with a MultiIndex of (datetime, instrument)")
@@ -60,6 +73,20 @@ def _top_bottom_spread(frame: pd.DataFrame, quantile: float = 0.2) -> float:
             continue
         spreads.append(float(long_leg.mean() - short_leg.mean()))
     return float(sum(spreads) / len(spreads)) if spreads else 0.0
+
+
+def _resolve_instruments(instruments: str | list[str] | None, default: str):
+    """Resolve a universe name (e.g. "csi300") into the object qlib 0.9.x expects.
+
+    pyqlib 0.9.7 rejects a plain string for D.features(instruments=...); it needs
+    the dict returned by D.instruments(). Lists are passed through unchanged.
+    """
+    from qlib.data import D
+
+    target = instruments or default
+    if isinstance(target, str):
+        return D.instruments(target)
+    return target
 
 
 class QlibFactorLab:
@@ -106,7 +133,7 @@ class QlibFactorLab:
         from qlib.data import D
 
         frame = D.features(
-            instruments=instruments or self.config.universe,
+            instruments=_resolve_instruments(instruments, self.config.universe),
             fields=[expression, "$close"],
             start_time=start_time,
             end_time=end_time,
@@ -133,7 +160,7 @@ class QlibFactorLab:
         from qlib.data import D
 
         frame = D.features(
-            instruments=instruments or self.config.universe,
+            instruments=_resolve_instruments(instruments, self.config.universe),
             fields=[definition.expression, "$close"],
             start_time=start_time,
             end_time=end_time,

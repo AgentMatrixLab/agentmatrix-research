@@ -675,15 +675,23 @@ def build_factor_evaluation_report(
 ) -> dict[str, Any]:
     """Legacy wrapper — compatible with service.py callers. Returns per-factor IC summary."""
     metrics: dict[str, dict[str, float]] = {}
+    # Compute forward returns once on a copy that keeps (date, code) as columns so
+    # the Series can be aligned by key instead of by row position (D2). The old
+    # code assigned a code-sorted Series into a date-major frame positionally.
+    returns_panel = panel[["date", "code", "close"]].sort_values(["code", "date"]).reset_index(drop=True)
+    returns_panel["forward_return_1d"] = compute_forward_returns(
+        returns_panel, price_col="close"
+    )
     for fname in factor_names:
         if fname not in factor_frame.columns:
             continue
         merged = panel[["date", "code", "close"]].merge(
             factor_frame[["date", "code", fname]], on=["date", "code"], how="left"
         )
-        merged["forward_return_1d"] = compute_forward_returns(
-            panel[["date", "code", "close"]].sort_values(["code", "date"]).reset_index(drop=True),
-            price_col="close",
+        merged = merged.merge(
+            returns_panel[["date", "code", "forward_return_1d"]],
+            on=["date", "code"],
+            how="left",
         )
         ic_series = merged.groupby("date").apply(
             lambda g: g[[fname, "forward_return_1d"]].dropna().corr(method="spearman").iloc[0, 1]
