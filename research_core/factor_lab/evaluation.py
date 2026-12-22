@@ -666,6 +666,45 @@ def compute_forward_returns(df, periods=1, price_col="close", date_col="date", c
 # Backward-compatible shims for existing service.py imports
 
 
+def _daily_spearman(frame: pd.DataFrame, factor_col: str, return_col: str, minimum_cross_section: int) -> pd.Series:
+    values: dict[pd.Timestamp, float] = {}
+    for date, group in frame.groupby("date", sort=True):
+        valid = group[[factor_col, return_col]].dropna()
+        if len(valid) < minimum_cross_section:
+            continue
+        values[pd.Timestamp(date)] = float(valid[factor_col].corr(valid[return_col], method="spearman"))
+    return pd.Series(values, dtype=float).dropna().sort_index()
+
+
+def _daily_long_short_spreads(
+    frame: pd.DataFrame,
+    factor_col: str,
+    return_col: str,
+    *,
+    minimum_half_size: int = 2,
+) -> pd.Series:
+    """Top-half minus bottom-half mean return per date, ranked by factor value.
+
+    Ties are broken by row order (rank method="first") so the split is
+    deterministic. With an odd cross-section the median name is excluded. A
+    date contributes only when each half holds at least ``minimum_half_size``
+    valid returns; dates that cannot form two halves are simply absent.
+    """
+    spreads: dict[pd.Timestamp, float] = {}
+    for date, group in frame.groupby("date", sort=True):
+        valid = group[[factor_col, return_col]].dropna()
+        ranks = valid[factor_col].rank(method="first")
+        half = len(valid) // 2
+        if half < minimum_half_size:
+            continue
+        bottom = valid.loc[ranks <= half, return_col]
+        top = valid.loc[ranks > len(valid) - half, return_col]
+        if len(bottom) < minimum_half_size or len(top) < minimum_half_size:
+            continue
+        spreads[pd.Timestamp(date)] = float(top.mean() - bottom.mean())
+    return pd.Series(spreads, dtype=float).sort_index()
+
+
 def build_factor_evaluation_report(
     panel: pd.DataFrame,
     factor_frame: pd.DataFrame,
@@ -674,29 +713,37 @@ def build_factor_evaluation_report(
     library: str,
 ) -> dict[str, Any]:
     """Legacy wrapper — compatible with service.py callers. Returns per-factor IC summary."""
-    metrics: dict[str, dict[str, float]] = {}
+    for name, frame in (("panel", panel), ("factor_frame", factor_frame)):
+        if frame[["date", "code"]].duplicated().any():
+            raise ValueError(
+                f"{name} contains duplicate (date, code) keys; refusing to evaluate an ambiguous cross-section"
+            )
+    # Forward returns are keyed by (date, code) and merged back onto the factor
+    # values, so a shuffled panel or a non-contiguous index can never pair a
+    # return with the wrong observation.
+    price_frame = panel[["date", "code", "close"]].sort_values(["code", "date"]).reset_index(drop=True)
+    price_frame["forward_return_1d"] = compute_forward_returns(price_frame, price_col="close")
+    forward_returns = price_frame[["date", "code", "forward_return_1d"]]
+
+    metrics: dict[str, dict[str, Any]] = {}
     for fname in factor_names:
         if fname not in factor_frame.columns:
             continue
         merged = panel[["date", "code", "close"]].merge(
             factor_frame[["date", "code", fname]], on=["date", "code"], how="left"
         )
-        merged["forward_return_1d"] = compute_forward_returns(
-            panel[["date", "code", "close"]].sort_values(["code", "date"]).reset_index(drop=True),
-            price_col="close",
-        )
-        ic_series = merged.groupby("date").apply(
-            lambda g: g[[fname, "forward_return_1d"]].dropna().corr(method="spearman").iloc[0, 1]
-            if len(g.dropna(subset=[fname, "forward_return_1d"])) >= 3
-            else None
-        ).dropna()
+        merged = merged.merge(forward_returns, on=["date", "code"], how="left")
+        ic_series = _daily_spearman(merged, fname, "forward_return_1d", minimum_cross_section=3)
+        long_short_series = _daily_long_short_spreads(merged, fname, "forward_return_1d")
         n_total = int(panel["code"].nunique() * panel["date"].nunique())
         n_obs = int(merged[fname].notna().sum())
         metrics[fname] = {
             "coverage_ratio": round(n_obs / max(n_total, 1), 4),
             "rank_ic_mean": round(float(ic_series.mean()), 6) if len(ic_series) > 0 else 0.0,
             "rank_ic_ir": round(float(ic_series.mean() / max(ic_series.std(), 1e-9)), 6) if len(ic_series) > 0 else 0.0,
-            "long_short_mean": round(float(ic_series.mean()), 6) if len(ic_series) > 0 else 0.0,
+            # The long-short spread is a return difference, not a RankIC mean;
+            # it is None (never a silent 0) when no date can form two halves.
+            "long_short_mean": round(float(long_short_series.mean()), 6) if len(long_short_series) > 0 else None,
             # Required by validation.py:build_validation_report
             "non_null_count": n_obs,
             "cross_section_count": int(panel["date"].nunique()),

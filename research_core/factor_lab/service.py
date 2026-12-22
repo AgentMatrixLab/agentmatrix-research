@@ -96,7 +96,7 @@ def _render_evaluation_markdown(report: dict[str, Any], *, factor_names: list[st
         metrics = report["summary"]["metrics"][factor_name]
         lines.append(
             f"| {factor_name} | {metrics['coverage_ratio']:.4f} | "
-            f"{metrics['rank_ic_mean']:.6f} | {metrics['rank_ic_ir']:.6f} | {metrics['long_short_mean']:.6f} |"
+            f"{metrics['rank_ic_mean']:.6f} | {metrics['rank_ic_ir']:.6f} | {_format_metric(metrics['long_short_mean'])} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -105,6 +105,11 @@ def _write_json(path: Path, payload: dict[str, Any]) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return str(path)
+
+
+def _format_metric(value: Any) -> str:
+    """Long-short mean is None when no date can form two halves."""
+    return "N/A" if value is None else f"{float(value):.6f}"
 
 
 def _quality_messages(quality: Any) -> str:

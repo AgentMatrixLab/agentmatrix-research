@@ -126,7 +126,7 @@ def main():
         m = metrics[fn]
         print(f"  {fn:>12s}: IC={m['rank_ic_mean']:.5f}  "
               f"IC_IR={m['rank_ic_ir']:.3f}  "
-              f"LS={m['long_short_mean']:.5f}  "
+              f"LS={'N/A' if m['long_short_mean'] is None else format(m['long_short_mean'], '.5f')}  "
               f"Coverage={m['coverage_ratio']:.1%}")
 
     # ═══════════════════════════════════════════════════════════
