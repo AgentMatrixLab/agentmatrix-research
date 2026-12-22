@@ -40,6 +40,35 @@ def _artifact_files(entry: dict[str, Any]) -> dict[str, str]:
     }
 
 
+def _strict_block_reason(payload: dict[str, Any]) -> str | None:
+    """Reason a validated factor may not enter a strict delivery package, or None.
+
+    Strict mode refuses to ship: substituted/fallback factors, factors with
+    unmeasured perturbation variants, anything not run under external_release
+    with licensing confirmed, and results not certified as executable. Preview
+    packaging (strict=False) is unchanged.
+    """
+    if payload.get("fallback_reason") or payload.get("substitution"):
+        return "strict delivery: the factor result carries a fallback/substitution record and is not deliverable"
+    perturbation = payload.get("perturbation") or {}
+    unmeasured = [
+        key
+        for key, value in perturbation.items()
+        if isinstance(value, dict) and value.get("measured") is False
+    ]
+    if unmeasured:
+        return f"strict delivery: parameter-perturbation evidence is unmeasured for variants {sorted(unmeasured)}"
+    if payload.get("release_classification") != "external_release" or payload.get("license_checked") is not True:
+        return (
+            "strict delivery: the result was not produced under external_release with "
+            "licensing explicitly checked"
+        )
+    executability = payload.get("executability")
+    if executability is not None and executability.get("certified") is not True:
+        return "strict delivery: the result is not certified as executable (fixed-cost research scenario)"
+    return None
+
+
 def build_delivery_package(
     *,
     output_dir: str | Path,
@@ -47,11 +76,18 @@ def build_delivery_package(
     results_root: str | Path | None = None,
     candidates_path: str | Path | None = None,
     copy_artifacts: bool = True,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Assemble a delivery package that contains **only** validated factors.
 
     Rejected, errored, needs-human and never-run factors are listed with their status and
     reason so the exclusions are auditable, but none of their artifacts are copied in.
+
+    With ``strict=True`` the package additionally refuses every validated factor whose
+    result payload shows a fallback/substitution, unmeasured perturbation evidence, a
+    non-external release classification, unconfirmed licensing, or no executability
+    certification; each refusal is recorded as an auditable exclusion. The default
+    (strict=False) keeps the preview behaviour unchanged.
     """
     if batch_manifest is not None and results_root is not None:
         raise DeliveryPackagingError("pass either batch_manifest or results_root, not both")
@@ -107,6 +143,25 @@ def build_delivery_package(
             continue
 
         files = _artifact_files(entry)
+        if strict:
+            result_path = (entry.get("artifacts") or {}).get("result")
+            payload: dict[str, Any] = {}
+            if result_path and Path(result_path).is_file():
+                try:
+                    payload = json.loads(Path(result_path).read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    payload = {}
+            block_reason = _strict_block_reason(payload)
+            if block_reason is not None:
+                excluded.append(
+                    {
+                        "factor_id": factor_id,
+                        "status": entry["status"],
+                        "failed_gates": entry["failed_gates"],
+                        "reason": block_reason,
+                    }
+                )
+                continue
         record: dict[str, Any] = {
             "factor_id": factor_id,
             "status": entry["status"],
@@ -146,6 +201,7 @@ def build_delivery_package(
     manifest: dict[str, Any] = {
         "package_id": package_root.name,
         "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "strict": bool(strict),
         "rule": (
             "only factors with status == 'validated' AND risk_exposure == false are included; "
             "everything else is listed as excluded with its status and reason"

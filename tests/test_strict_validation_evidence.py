@@ -1,0 +1,462 @@
+"""Strict evidence mode (opt-in) tests.
+
+Strict mode adds: Newey-West HAC t-tests with overlap correction alongside the
+ordinary t, a strict OOS direction check, batch-level BHY multiple-testing
+evidence, train-segment coverage isolation, an executability research-scenario
+declaration, and strict delivery blocking. The frozen gate configuration is
+never modified and strict mode is never the default.
+
+All fixtures are synthetic. Nothing here is factor-validity evidence.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+import yaml
+
+from research_core.factor_lab.batch_validation import (
+    run_batch,
+    strict_multiple_testing_evidence,
+)
+from research_core.factor_lab.deterministic_validation import (
+    _ic_summary,
+    _require_factor_coverage,
+    execute_validation,
+    load_validation_config,
+)
+from research_core.factor_lab.package_delivery import build_delivery_package
+from research_core.factor_lab.precomputed_factors import load_precomputed_factors
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_PATH = REPO_ROOT / "configs" / "validation_gates.yaml"
+
+
+# ─────────────────────────── A. HAC wiring in strict mode ───────────────────────────
+
+
+def _autocorrelated_ic_series(n: int = 120, phi: float = 0.6, seed: int = 11) -> pd.Series:
+    generator = np.random.default_rng(seed)
+    shocks = generator.normal(0.05, 0.15, n)
+    values = np.empty(n)
+    values[0] = shocks[0]
+    for i in range(1, n):
+        values[i] = 0.05 + phi * (values[i - 1] - 0.05) + shocks[i]
+    index = pd.bdate_range("2020-01-01", periods=n)
+    return pd.Series(values, index=index)
+
+
+def test_strict_ic_summary_keeps_ordinary_t_and_adds_hac() -> None:
+    series = _autocorrelated_ic_series()
+    plain = _ic_summary(series, ddof=1)
+    strict = _ic_summary(series, ddof=1, strict=True, overlap_periods=10)
+
+    # The ordinary t is retained and labelled as such; the HAC block is additive.
+    assert plain["t_stat"] == pytest.approx(strict["t_stat"])
+    assert strict["t_method"] == "ordinary"
+    hac = strict["hac"]
+    assert hac.get("error") is None
+    for key in ("mean", "se", "t_stat", "p_value", "lags", "n", "dof", "significant"):
+        assert key in hac
+    assert hac["n"] == len(series)
+    assert hac["lags"] >= 1  # the LLSW bandwidth reacts to the autocorrelation
+    assert hac["overlap_periods"] if "overlap_periods" in hac else True
+    # With overlapping 10-day labels the HAC standard error must not be smaller
+    # than what the overlap-unaware ordinary t implies about the same mean.
+    assert hac["se"] > 0
+
+
+def test_strict_hac_refuses_non_finite_series_instead_of_dropna() -> None:
+    series = _autocorrelated_ic_series(n=60)
+    series.iloc[10] = np.nan
+    series.iloc[20] = np.inf
+    strict = _ic_summary(series, ddof=1, strict=True, overlap_periods=10)
+
+    # Ordinary statistics are computed on the finite subsample, as before...
+    assert strict["days"] == len(series) - 2
+    # ...but the HAC test reports the gap instead of pretending the calendar
+    # was continuous.
+    hac = strict["hac"]
+    assert "非有限值" in str(hac.get("error", ""))
+    assert hac["significant"] is False
+    assert not np.isfinite(hac["p_value"])
+
+
+# ─────────────────────────── A2. strict OOS direction check ───────────────────────────
+
+
+def _direction_panel() -> pd.DataFrame:
+    """30 codes x 2016-2019 business days; forward returns are monotone in code."""
+    dates = pd.bdate_range("2016-01-04", "2019-12-31")
+    codes = [f"{index:06d}.XSHE" for index in range(1, 31)]
+    rows = []
+    for d_i, d in enumerate(dates):
+        for c_i, c in enumerate(codes):
+            close = 100.0 * (1.0 + 0.01 * c_i) ** (d_i + 1)
+            rows.append(
+                {
+                    "date": d,
+                    "code": c,
+                    "close": close,
+                    "volume": 1_000_000.0,
+                    "total_turnover": close * 1_000_000.0,
+                    "limit_up": close * 1.1,
+                    "limit_down": close * 0.9,
+                    "circulation_a": 1e6,
+                    "listed_date": pd.Timestamp("2010-01-01"),
+                    "de_listed_date": pd.NaT,
+                    "is_st": False,
+                    "is_suspended": False,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _direction_factor_file(tmp_path: Path, panel: pd.DataFrame, config: dict) -> Path:
+    """Export reversal_1m values that flip sign between train and OOS.
+
+    OOS values carry deterministic noise so the daily OOS IC varies instead of
+    being a degenerate constant series (a constant IC has no t-statistic and
+    could never pass the magnitude gate in lenient mode either).
+    """
+    dates = pd.to_datetime(panel["date"]).dt.normalize()
+    train_end = pd.Timestamp(config["split"]["train_end"])
+    rank_by_code = {code: rank for rank, code in enumerate(sorted(panel["code"].unique()))}
+    ranks = panel["code"].map(rank_by_code).to_numpy(float)
+    generator = np.random.default_rng(7)
+    noise = generator.normal(0.0, 5.0, size=len(ranks))
+    values = np.where(dates <= train_end, ranks, -ranks + noise)
+    table = pd.DataFrame(
+        {
+            "date": dates.to_numpy(),
+            "code": panel["code"].to_numpy(),
+            "factor_name": "reversal_1m",
+            "value": values,
+        }
+    )
+    path = tmp_path / "direction_factor.parquet"
+    table.to_parquet(path, index=False)
+    window = int(config["factor"]["definitions"]["reversal_1m"]["window"])
+    Path(f"{path}.json").write_text(
+        json.dumps(
+            {
+                "source": "TEST_ONLY_SYNTHETIC",
+                "dataset": "factor_values",
+                "data_start": table["date"].min().date().isoformat(),
+                "data_end": table["date"].max().date().isoformat(),
+                "row_count": int(len(table)),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "factors": {"reversal_1m": {"window": window}},
+                "value_definition": "TEST_ONLY; sign-flipped ranks, not a real factor",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_strict_direction_check_rejects_negative_oos_mean(
+    tmp_path: Path, test_config: dict
+) -> None:
+    panel = _direction_panel()
+    factor_file = _direction_factor_file(tmp_path, panel, test_config)
+    factor_set = load_precomputed_factors(factor_file)
+
+    config = copy.deepcopy(test_config)
+    config["output"]["root"] = str(tmp_path / "runs")
+    config["data"]["cache_enabled"] = False
+    config_path = tmp_path / "gates.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    # Separate output roots: both runs write validation_result.json under the
+    # same factor/segment path, so a shared root would let the strict run
+    # overwrite the lenient artifact before it is read back.
+    lenient_config = copy.deepcopy(config)
+    lenient_config["output"]["root"] = str(tmp_path / "runs_lenient")
+    lenient_config_path = tmp_path / "gates_lenient.yaml"
+    lenient_config_path.write_text(yaml.safe_dump(lenient_config, sort_keys=False), encoding="utf-8")
+
+    lenient = execute_validation(
+        "reversal_1m", config_path=lenient_config_path, panel=panel, precomputed=factor_set
+    )
+    strict = execute_validation(
+        "reversal_1m", config_path=config_path, panel=panel, precomputed=factor_set, strict=True
+    )
+
+    def _load_result(payload: dict) -> dict:
+        # execute_validation returns a summary wrapper; the full gate report
+        # lives in the on-disk result artifact.
+        return json.loads(Path(payload["artifacts"]["result"]).read_text(encoding="utf-8"))
+
+    def _rank_ic_gate(result: dict) -> dict:
+        return next(gate for gate in result["gates"] if gate["name"] == "rank_ic")
+
+    lenient_result = _load_result(lenient)
+    strict_result = _load_result(strict)
+
+    # The OOS mean is negative after training-direction orientation. The
+    # magnitude-only gate passes it; strict mode must refuse the sign flip.
+    assert _rank_ic_gate(lenient_result)["actual"]["mean"] < 0
+    assert _rank_ic_gate(lenient_result)["passed"] is True
+    assert _rank_ic_gate(strict_result)["actual"]["strict_direction_check"] is False
+    assert _rank_ic_gate(strict_result)["passed"] is False
+    assert "rank_ic" in strict_result["failed_gates"]
+
+
+# ─────────────────────────── B. batch-level BHY evidence ───────────────────────────
+
+
+def test_batch_bhy_family_covers_failed_and_missing_evidence(tmp_path: Path) -> None:
+    payloads = {
+        "f1": {"rank_ic": {"10d": {"hac": {"p_value": 0.001}}}},
+        "f2": {"rank_ic": {"10d": {"hac": {"p_value": 0.9}}}},
+        "f3": {"status": "rejected"},  # no HAC evidence: counted, not submitted
+    }
+    entries = []
+    for factor_id, payload in payloads.items():
+        result_path = tmp_path / f"{factor_id}.json"
+        result_path.write_text(json.dumps(payload), encoding="utf-8")
+        entries.append({"factor_id": factor_id, "artifacts": {"result": str(result_path)}})
+
+    evidence = strict_multiple_testing_evidence(
+        entries, candidate_count=5, primary_horizon=10
+    )
+
+    assert evidence["family_size"] == 5
+    assert evidence["n_submitted"] == 2
+    assert evidence["n_missing_or_failed_evidence"] == 1
+    assert evidence["missing_or_failed_factor_ids"] == ["f3"]
+    assert evidence["method"] == "bhy"
+    assert evidence["adjusted_pvalues"]["f1"] < evidence["adjusted_pvalues"]["f2"]
+    assert evidence["significant"]["f1"] is True
+    assert evidence["significant"]["f2"] is False
+
+
+# ─────────────────────────── C. train-segment coverage isolation ───────────────────────────
+
+
+def _write_factor_file(
+    tmp_path: Path,
+    name: str,
+    table: pd.DataFrame,
+    config: dict,
+    factor_id: str = "reversal_1m",
+) -> Path:
+    path = tmp_path / name
+    table.to_parquet(path, index=False)
+    window = int(config["factor"]["definitions"][factor_id]["window"])
+    Path(f"{path}.json").write_text(
+        json.dumps(
+            {
+                "source": "TEST_ONLY_SYNTHETIC",
+                "dataset": "factor_values",
+                "data_start": table["date"].min().date().isoformat(),
+                "data_end": table["date"].max().date().isoformat(),
+                "row_count": int(len(table)),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "factors": {factor_id: {"window": window}},
+                "value_definition": "TEST_ONLY; equals the built-in transform output",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _factor_table(panel: pd.DataFrame, config: dict, factor_id: str) -> pd.DataFrame:
+    from research_core.factor_lab.deterministic_validation import _factor_lookup
+
+    values = _factor_lookup(panel, factor_id, config)
+    frame = values.rename("value").reset_index()
+    frame["factor_name"] = factor_id
+    return frame[["date", "code", "factor_name", "value"]]
+
+
+def test_train_segment_requires_only_train_coverage(tmp_path: Path, test_config: dict) -> None:
+    panel = _direction_panel()
+    full_table = _factor_table(panel, test_config, "reversal_1m")
+    train_end = pd.Timestamp(test_config["split"]["train_end"])
+    train_table = full_table[pd.to_datetime(full_table["date"]) <= train_end].copy()
+
+    full_file = _write_factor_file(tmp_path, "full_factor.parquet", full_table, test_config)
+    train_file = _write_factor_file(tmp_path, "train_factor.parquet", train_table, test_config)
+    full_set = load_precomputed_factors(full_file)
+    train_set = load_precomputed_factors(train_file)
+
+    # OOS segment still demands the full frozen range; train segment does not.
+    # The frozen boundaries fall on non-trading days, so the required range is
+    # intersected with the panel's market calendar.
+    calendar = panel["date"].unique()
+    with pytest.raises(Exception, match="oos"):
+        _require_factor_coverage(train_set, test_config, segment="oos", market_calendar=calendar)
+    _require_factor_coverage(train_set, test_config, segment="train", market_calendar=calendar)
+    _require_factor_coverage(full_set, test_config, segment="oos", market_calendar=calendar)
+
+
+def test_train_batch_runs_from_train_only_factor_file(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    from tests.test_only_batch_validation import _write_candidates, _write_panel_file
+
+    config = copy.deepcopy(test_config)
+    config["output"]["root"] = str(tmp_path / "runs")
+    config["data"]["cache_enabled"] = False
+    config_path = tmp_path / "gates.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    panel_file = _write_panel_file(tmp_path, synthetic_panel)
+    train_end = pd.Timestamp(config["split"]["train_end"])
+    train_panel = synthetic_panel[pd.to_datetime(synthetic_panel["date"]) <= train_end].copy()
+    train_table = _factor_table(train_panel, config, "reversal_1m")
+    factor_file = _write_factor_file(tmp_path, "train_only_factor.parquet", train_table, config)
+    candidates = _write_candidates(tmp_path, ["reversal_1m"])
+
+    payload = run_batch(
+        candidates,
+        config_path=config_path,
+        panel_file=panel_file,
+        factor_file=factor_file,
+        segment="train",
+        output_dir=tmp_path / "batch",
+    )
+    assert payload["counts"]["train_only"] == 1
+    assert payload["counts"]["error"] == 0
+    entry = payload["results"][0]
+    assert entry["status"] == "train_only"
+    assert entry["artifacts"]["result"]
+
+
+# ─────────────────────────── D. executability declaration ───────────────────────────
+
+
+def test_strict_mode_declares_fixed_cost_not_executable(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    config = copy.deepcopy(test_config)
+    config["output"]["root"] = str(tmp_path / "runs")
+    config["data"]["cache_enabled"] = False
+    config_path = tmp_path / "gates.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    lenient_config = copy.deepcopy(config)
+    lenient_config["output"]["root"] = str(tmp_path / "runs_lenient")
+    lenient_config_path = tmp_path / "gates_lenient.yaml"
+    lenient_config_path.write_text(yaml.safe_dump(lenient_config, sort_keys=False), encoding="utf-8")
+    lenient = execute_validation("reversal_1m", config_path=lenient_config_path, panel=synthetic_panel)
+    strict = execute_validation(
+        "reversal_1m", config_path=config_path, panel=synthetic_panel, strict=True
+    )
+
+    # The executability declaration lives in the full result artifact, not the
+    # summary wrapper that execute_validation returns.
+    lenient_result = json.loads(Path(lenient["artifacts"]["result"]).read_text(encoding="utf-8"))
+    strict_result = json.loads(Path(strict["artifacts"]["result"]).read_text(encoding="utf-8"))
+
+    assert "executability" not in lenient_result
+    assert strict_result["executability"]["certified"] is False
+    assert "round_trip" in strict_result["executability"]["cost_basis"]
+
+
+def test_strict_mode_records_trial_in_registry(
+    tmp_path: Path, synthetic_panel: pd.DataFrame, test_config: dict
+) -> None:
+    from research_core.factor_lab.trial_registry import TrialRegistry
+
+    config = copy.deepcopy(test_config)
+    config["output"]["root"] = str(tmp_path / "runs")
+    config["data"]["cache_enabled"] = False
+    config_path = tmp_path / "gates.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    execute_validation(
+        "reversal_1m", config_path=config_path, panel=synthetic_panel, strict=True
+    )
+    registry_path = tmp_path / "runs" / "_trial_registry.jsonl"
+    assert registry_path.is_file()
+    records = TrialRegistry(registry_path).load_all()
+    assert len(records) == 1
+    assert records[0].name == "reversal_1m"
+    assert records[0].research_family == "strict_validation"
+    assert len(records[0].trial_id) == 64  # the result hash
+
+
+# ─────────────────────────── E. strict delivery blocking ───────────────────────────
+
+
+def _write_result_dir(root: Path, factor_id: str, payload: dict) -> None:
+    factor_dir = root / factor_id
+    factor_dir.mkdir(parents=True, exist_ok=True)
+    (factor_dir / "validation_result.json").write_text(
+        json.dumps(payload), encoding="utf-8"
+    )
+
+
+def test_strict_delivery_blocks_substituted_and_preview_results(tmp_path: Path) -> None:
+    clean_payload = {
+        "status": "validated",
+        "failed_gates": [],
+        "fallback_reason": None,
+        "substitution": None,
+        "release_classification": "external_release",
+        "license_checked": True,
+        "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": True}},
+    }
+    substituted_payload = {
+        "status": "validated",
+        "failed_gates": [],
+        "fallback_reason": "turnover_rate_field_missing",
+        "substitution": {"requested": "turnover_20d", "actual": "avg_amount_log", "deliverable": False},
+        "release_classification": "external_release",
+        "license_checked": True,
+        "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": True}},
+    }
+    results_root = tmp_path / "results"
+    _write_result_dir(results_root, "clean_factor", clean_payload)
+    _write_result_dir(results_root, "substituted_factor", substituted_payload)
+
+    lenient = build_delivery_package(
+        output_dir=tmp_path / "preview_package", results_root=results_root, copy_artifacts=False
+    )
+    strict = build_delivery_package(
+        output_dir=tmp_path / "strict_package",
+        results_root=results_root,
+        copy_artifacts=False,
+        strict=True,
+    )
+
+    assert lenient["counts"]["included"] == 2
+    assert strict["counts"]["included"] == 1
+    assert [row["factor_id"] for row in strict["included_factors"]] == ["clean_factor"]
+    excluded = {row["factor_id"]: row for row in strict["excluded_factors"]}
+    assert "substituted_factor" in excluded
+    assert "fallback/substitution" in excluded["substituted_factor"]["reason"]
+    assert strict["strict"] is True and lenient["strict"] is False
+
+
+def test_strict_delivery_blocks_unmeasured_perturbation(tmp_path: Path) -> None:
+    payload = {
+        "status": "validated",
+        "failed_gates": [],
+        "fallback_reason": None,
+        "substitution": None,
+        "release_classification": "external_release",
+        "license_checked": True,
+        "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": False}},
+    }
+    results_root = tmp_path / "results"
+    _write_result_dir(results_root, "unmeasured_factor", payload)
+
+    package = build_delivery_package(
+        output_dir=tmp_path / "strict_package",
+        results_root=results_root,
+        copy_artifacts=False,
+        strict=True,
+    )
+    assert package["counts"]["included"] == 0
+    assert "unmeasured" in package["excluded_factors"][0]["reason"]

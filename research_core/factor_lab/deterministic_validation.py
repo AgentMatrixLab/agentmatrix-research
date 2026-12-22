@@ -20,6 +20,8 @@ from research_core.factor_lab.precomputed_factors import (
     load_precomputed_factors,
     perturbation_factor_name,
 )
+from research_core.factor_lab.statistical_corrections import newey_west_t_test
+from research_core.factor_lab.trial_registry import TrialRegistry
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -129,16 +131,42 @@ def _paths(config: dict[str, Any], factor_id: str, *, segment: str = "oos") -> V
     )
 
 
-def _require_factor_coverage(precomputed: PrecomputedFactorSet, config: dict[str, Any]) -> None:
-    """The factor export must cover the frozen train..oos range; gaps are not silently filled."""
+def _require_factor_coverage(
+    precomputed: PrecomputedFactorSet,
+    config: dict[str, Any],
+    *,
+    segment: str = "oos",
+    market_calendar: Iterable[Any] | None = None,
+) -> None:
+    """The factor export must cover the frozen evaluation range; gaps are not silently filled.
+
+    A training-segment run never touches the sealed OOS window, so it only
+    requires train coverage. This keeps train-only exploration runnable from a
+    train-only export, while an OOS run still demands the full frozen range.
+
+    The frozen split boundaries are calendar dates and may fall on non-trading
+    days (holidays, weekends). When a market calendar is supplied, the required
+    range is intersected with it: the factor export must cover every trading
+    day the evaluation can actually touch, from the first trading day on or
+    after ``train_start`` to the last trading day on or before the segment end.
+    Without a calendar the raw frozen dates are used (the conservative default).
+    """
     span_start, span_end = precomputed.coverage_span()
     split = config["split"]
     required_start = date.fromisoformat(str(split["train_start"]))
-    required_end = date.fromisoformat(str(split["oos_end"]))
+    required_end = date.fromisoformat(str(split["oos_end"] if segment == "oos" else split["train_end"]))
+    if market_calendar is not None:
+        calendar = sorted({pd.Timestamp(day).date() for day in market_calendar})
+        trading_starts = [day for day in calendar if day >= required_start]
+        trading_ends = [day for day in calendar if day <= required_end]
+        if trading_starts:
+            required_start = trading_starts[0]
+        if trading_ends:
+            required_end = trading_ends[-1]
     if span_start > required_start or span_end < required_end:
         raise PrecomputedFactorError(
-            "precomputed factor file does not cover the frozen train..oos range "
-            f"(file {span_start}..{span_end}, required {required_start}..{required_end})"
+            "precomputed factor file does not cover the required "
+            f"{segment} range (file {span_start}..{span_end}, required {required_start}..{required_end})"
         )
 
 
@@ -585,28 +613,43 @@ def _daily_rank_ic(
     return pd.Series(values, dtype=float).sort_index()
 
 
-def _ic_summary(series: pd.Series, ddof: int) -> dict[str, Any]:
+def _ic_summary(
+    series: pd.Series,
+    ddof: int,
+    *,
+    strict: bool = False,
+    overlap_periods: int | None = None,
+) -> dict[str, Any]:
     clean = series.replace([np.inf, -np.inf], np.nan).dropna()
     mean = float(clean.mean()) if len(clean) else float("nan")
     std = float(clean.std(ddof=ddof)) if len(clean) > ddof else float("nan")
     t_stat = mean / (std / math.sqrt(len(clean))) if len(clean) > ddof and std > 0 else float("nan")
-    yearly: dict[str, Any] = {}
+    summary: dict[str, Any] = {
+        "mean": mean,
+        "ic_ir": float(mean / std) if std > 0 else float("nan"),
+        "t_stat": t_stat,
+        "days": int(len(clean)),
+        "yearly": {},
+    }
     if len(clean):
         for year, values in clean.groupby(clean.index.year):
             year_std = float(values.std(ddof=ddof)) if len(values) > ddof else float("nan")
-            yearly[str(year)] = {
+            summary["yearly"][str(year)] = {
                 "mean": float(values.mean()),
                 "ic_ir": float(values.mean() / year_std) if year_std > 0 else float("nan"),
                 "t_stat": float(values.mean() / (year_std / math.sqrt(len(values)))) if year_std > 0 else float("nan"),
                 "days": int(len(values)),
             }
-    return {
-        "mean": mean,
-        "ic_ir": float(mean / std) if std > 0 else float("nan"),
-        "t_stat": t_stat,
-        "days": int(len(clean)),
-        "yearly": yearly,
-    }
+    if strict:
+        # Strict mode keeps the ordinary t (labelled as such) and adds a
+        # Newey-West HAC test with the horizon as the overlap period. The raw
+        # series — including non-finite values — is passed through untouched:
+        # the HAC contract refuses to dropna and pass gaps off as a continuous
+        # calendar, so a gappy series is reported as a HAC failure reason
+        # instead of a silently inflated p-value.
+        summary["t_method"] = "ordinary"
+        summary["hac"] = newey_west_t_test(series, overlap_periods=overlap_periods)
+    return summary
 
 
 def _neutralize_styles(
@@ -896,6 +939,7 @@ def validate_panel(
     precomputed: PrecomputedFactorSet | None = None,
     segment: str = "oos",
     base_window_override: int | None = None,
+    strict: bool = False,
 ) -> tuple[dict[str, Any], str]:
     if segment not in SEGMENTS:
         raise ValueError(f"segment must be one of {SEGMENTS}, got {segment!r}")
@@ -1030,7 +1074,9 @@ def validate_panel(
             minimum_cross_section=minimum_cross_section,
         )
         oos_ic_series[horizon] = series
-        rank_ic[f"{horizon}d"] = _ic_summary(series * direction, ddof)
+        rank_ic[f"{horizon}d"] = _ic_summary(
+            series * direction, ddof, strict=strict, overlap_periods=horizon
+        )
 
     coverage_by_date = oos.groupby("date")["factor_value"].apply(lambda values: float(values.notna().mean()))
     coverage_actual = float(coverage_by_date.mean()) if len(coverage_by_date) else float("nan")
@@ -1131,6 +1177,18 @@ def validate_panel(
         }
     rank_threshold = gate_config["rank_ic"]
     primary_ic = rank_ic[f"{primary_horizon}d"]
+    rank_ic_passed = (
+        abs(primary_ic["mean"]) >= float(rank_threshold["minimum_abs_mean"])
+        and abs(primary_ic["t_stat"]) >= float(rank_threshold["minimum_abs_t_stat"])
+    )
+    rank_ic_actual: dict[str, Any] = {"horizon": primary_horizon, **primary_ic}
+    if strict:
+        # Strict direction check: after orienting by the training-period sign,
+        # a negative OOS mean must never pass, however large its magnitude —
+        # magnitude-only gates would otherwise certify a sign flip as alpha.
+        strict_direction_ok = math.isfinite(primary_ic["mean"]) and primary_ic["mean"] >= 0
+        rank_ic_passed = rank_ic_passed and strict_direction_ok
+        rank_ic_actual["strict_direction_check"] = strict_direction_ok
     valid_train_labels = train[primary_return].notna()
     max_train_target = train.loc[valid_train_labels, f"target_date_{primary_horizon}d"].dropna().max()
     oos_sealed = bool(
@@ -1148,9 +1206,8 @@ def validate_panel(
         ),
         "rank_ic": _gate(
             "rank_ic",
-            abs(primary_ic["mean"]) >= float(rank_threshold["minimum_abs_mean"])
-            and abs(primary_ic["t_stat"]) >= float(rank_threshold["minimum_abs_t_stat"]),
-            {"horizon": primary_horizon, **primary_ic},
+            rank_ic_passed,
+            rank_ic_actual,
             rank_threshold,
         ),
         "oos_seal": _gate(
@@ -1238,6 +1295,19 @@ def validate_panel(
         "gates": ordered_gates,
         "failed_gates": [item["name"] for item in failed],
     }
+    if strict:
+        # Strict mode: the fixed round-trip cost is a declared research scenario.
+        # No execution platform, slippage model or market-impact simulation was
+        # modelled, so nothing in strict mode is certified as executable.
+        result["executability"] = {
+            "certified": False,
+            "cost_basis": "fixed round_trip_total from the frozen gate configuration",
+            "note": (
+                "Strict mode: this result is a research scenario with a fixed round-trip "
+                "cost; it is not certified as executable and must not be presented as an "
+                "executable-strategy backtest."
+            ),
+        }
     # Provenance is recorded in run_manifest.json only, so that result_hash stays a pure
     # function of the numbers: the native transform and the precomputed channel must produce
     # the same result_hash for the same data.
@@ -1313,6 +1383,7 @@ def execute_validation(
     universe_codes: set[str] | None = None,
     delisted_codes: set[str] | None = None,
     integrity_required: bool = False,
+    strict: bool = False,
 ) -> dict[str, Any]:
     if segment not in SEGMENTS:
         raise ValueError(f"segment must be one of {SEGMENTS}, got {segment!r}")
@@ -1334,7 +1405,6 @@ def execute_validation(
         # caught here: a bad factor export must stop the run, never degrade silently.
         precomputed_set = load_precomputed_factors(factor_file, sidecar_path=factor_sidecar)
     if precomputed_set is not None:
-        _require_factor_coverage(precomputed_set, config)
         precomputed_set.require(factor_id)
 
     try:
@@ -1358,6 +1428,17 @@ def execute_validation(
             }
         else:
             loaded_panel, loaded_metadata = RQDataPanelLoader(config).load(factor_id)
+
+        if precomputed_set is not None:
+            # Coverage is checked against the market calendar actually present in
+            # the panel: frozen split boundaries may fall on non-trading days, and
+            # a trading-day factor export can never cover them literally.
+            _require_factor_coverage(
+                precomputed_set,
+                config,
+                segment=segment,
+                market_calendar=loaded_panel["date"].unique(),
+            )
 
         # ── Gate 0: data-integrity checks (point-in-time, look-ahead,
         # survivorship). Runs BEFORE any statistical evaluation: a failing
@@ -1430,6 +1511,7 @@ def execute_validation(
             precomputed=precomputed_set,
             segment=segment,
             base_window_override=base_window_override,
+            strict=strict,
         )
     except MissingDataError as exc:
         needs_human = {
@@ -1445,6 +1527,26 @@ def execute_validation(
     params_hash = _sha256(_canonical_json({"factor_id": factor_id, "config": config}))
     result_safe = _json_safe(result, precision=precision)
     result_hash = _sha256(_canonical_json(result_safe))
+    if strict:
+        # Strict mode reserves every run in the append-only trial registry keyed by
+        # its result hash, so downstream multiple-testing control can count the
+        # real number of trials (simplified final-check consumption; the registry
+        # is append-only and a repeated hash is idempotent evidence of a re-run).
+        primary_horizon_strict = int(config["forward_returns"]["primary_horizon"])
+        TrialRegistry(
+            PROJECT_ROOT / config["output"]["root"] / "_trial_registry.jsonl"
+        ).record(
+            trial_id=result_hash,
+            name=factor_id,
+            outcome=str(result_safe.get("status", "")),
+            metrics={
+                "segment": segment,
+                "primary_rank_ic_mean": (result_safe.get("rank_ic") or {})
+                .get(f"{primary_horizon_strict}d", {})
+                .get("mean"),
+            },
+            research_family="strict_validation",
+        )
     manifest = {
         "data_snapshot_hash": data_snapshot_hash,
         "code_commit": _git_commit(),

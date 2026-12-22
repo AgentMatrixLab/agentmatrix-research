@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -257,6 +258,55 @@ def _build_entry(
     }
 
 
+def strict_multiple_testing_evidence(
+    entries: list[dict[str, Any]],
+    *,
+    candidate_count: int,
+    primary_horizon: int,
+    fdr: float = 0.05,
+) -> dict[str, Any]:
+    """Batch-level BHY correction over the full candidate family (strict mode).
+
+    Uses the unrounded primary-horizon HAC p-values from each factor's persisted
+    result. Failed, needs-human and missing-evidence factors stay in the family
+    size but contribute no p-value (implicitly not rejected) and are counted
+    explicitly. The family evidence lives at the batch level and never enters a
+    per-factor result_hash.
+    """
+    from research_core.factor_lab.statistical_corrections import bhy_multiple_testing_correction
+
+    pvalues: dict[str, float] = {}
+    missing_evidence: list[str] = []
+    for entry in entries:
+        factor_id = str(entry["factor_id"])
+        result_path = (entry.get("artifacts") or {}).get("result")
+        payload: dict[str, Any] = {}
+        if result_path and Path(result_path).is_file():
+            try:
+                payload = json.loads(Path(result_path).read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                payload = {}
+        hac = ((payload or {}).get("rank_ic") or {}).get(f"{primary_horizon}d", {}).get("hac") or {}
+        p_value = hac.get("p_value")
+        if (
+            isinstance(p_value, (int, float))
+            and not isinstance(p_value, bool)
+            and math.isfinite(float(p_value))
+            and 0.0 <= float(p_value) <= 1.0
+        ):
+            pvalues[factor_id] = float(p_value)
+        else:
+            missing_evidence.append(factor_id)
+    family_size = max(int(candidate_count), 1)
+    correction = bhy_multiple_testing_correction(pvalues, fdr=fdr, n_tests=family_size)
+    return {
+        **correction,
+        "family_size": family_size,
+        "n_missing_or_failed_evidence": len(missing_evidence),
+        "missing_or_failed_factor_ids": sorted(missing_evidence),
+    }
+
+
 def run_batch(
     candidates_path: str | Path,
     *,
@@ -268,6 +318,7 @@ def run_batch(
     segment: str = "oos",
     output_dir: str | Path | None = None,
     factor_ids: Iterable[str] | None = None,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Run every candidate factor, recording per-factor failures without stopping the batch."""
     config = load_validation_config(config_path)
@@ -285,7 +336,19 @@ def run_batch(
     split = config["split"]
     span_start, span_end = factor_set.coverage_span()
     required_start = pd.Timestamp(split["train_start"]).date()
-    required_end = pd.Timestamp(split["oos_end"]).date()
+    # A training-segment batch never touches the sealed OOS window, so a
+    # train-only factor export is sufficient there; an OOS batch still demands
+    # coverage of the full frozen range. Frozen boundaries may fall on
+    # non-trading days, so the required range is intersected with the market
+    # calendar actually present in the panel.
+    required_end = pd.Timestamp(split["oos_end" if segment == "oos" else "train_end"]).date()
+    calendar = sorted({pd.Timestamp(day).date() for day in panel.frame["date"].unique()})
+    trading_starts = [day for day in calendar if day >= required_start]
+    trading_ends = [day for day in calendar if day <= required_end]
+    if trading_starts:
+        required_start = trading_starts[0]
+    if trading_ends:
+        required_end = trading_ends[-1]
     if span_start > required_start or span_end < required_end:
         raise BatchValidationError(
             "precomputed factor file does not cover the frozen train..oos range "
@@ -334,6 +397,7 @@ def run_batch(
                 segment=segment,
                 extra_manifest=panel_provenance,
                 base_window_override=candidate.window,
+                strict=strict,
             )
         except Exception as exc:  # one bad factor must not stop the batch
             entries.append(
@@ -469,6 +533,17 @@ def run_batch(
         },
     }
     manifest_path = output_root / "batch_manifest.json"
+    if strict:
+        # Strict mode: batch-level BHY correction over the full candidate family.
+        # The family evidence is stored in the batch manifest only — it is computed
+        # after the per-factor results are sealed and never enters a result_hash.
+        manifest["strict_evidence"] = {
+            "multiple_testing": strict_multiple_testing_evidence(
+                entries,
+                candidate_count=len(candidates),
+                primary_horizon=primary_horizon,
+            )
+        }
     manifest_path.write_text(
         json.dumps(_json_safe(manifest, precision=int(config["output"]["float_precision"])), ensure_ascii=False, indent=2, sort_keys=True)
         + "\n",
