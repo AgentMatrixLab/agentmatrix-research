@@ -613,6 +613,35 @@ def _daily_rank_ic(
     return pd.Series(values, dtype=float).sort_index()
 
 
+def _expected_ic_calendar(
+    market_calendar: list[pd.Timestamp],
+    oos_start: str,
+    oos_end: str,
+    horizon: int,
+) -> pd.DatetimeIndex:
+    """Expected evaluation calendar for one IC horizon, built from the
+    unfiltered market trading calendar.
+
+    A date is an expected evaluation day when both the signal day and its
+    horizon-step target day fall inside the frozen OOS window. Days whose whole
+    cross-section is ineligible stay on this calendar — they are missing
+    observations, not a shorter series. Days whose target crosses the window
+    end are not evaluable and are not expected.
+    """
+    calendar = pd.DatetimeIndex(market_calendar)
+    start, end = pd.Timestamp(oos_start), pd.Timestamp(oos_end)
+    step = int(horizon)
+    expected: list[pd.Timestamp] = []
+    for idx, date in enumerate(calendar):
+        if date < start or date > end:
+            continue
+        target_idx = idx + step
+        if target_idx >= len(calendar) or calendar[target_idx] > end:
+            continue
+        expected.append(date)
+    return pd.DatetimeIndex(expected)
+
+
 def _ic_summary(
     series: pd.Series,
     ddof: int,
@@ -1091,14 +1120,15 @@ def validate_panel(
         oos_ic_series[horizon] = series
         calendar_days = None
         if strict:
-            # Strict calendar alignment: the days this horizon was supposed to
-            # be evaluated on are the OOS dates whose label is defined. A date
-            # whose cross-section fell below the minimum is a missing
-            # observation on that calendar, not a shorter series.
-            target_col = f"target_date_{horizon}d"
-            calendar_days = pd.DatetimeIndex(
-                oos.loc[oos[target_col].notna(), "date"].unique()
-            ).sort_values()
+            # Strict calendar alignment: the expected days come from the
+            # unfiltered market trading calendar, keeping only dates whose
+            # signal day and target day both fall inside the frozen OOS
+            # window. A day whose whole cross-section is ineligible stays on
+            # this calendar as a missing observation; a day whose target
+            # crosses the window end is not evaluable and is not expected.
+            calendar_days = _expected_ic_calendar(
+                market_calendar, split["oos_start"], split["oos_end"], horizon
+            )
         rank_ic[f"{horizon}d"] = _ic_summary(
             series * direction,
             ddof,
@@ -1127,12 +1157,12 @@ def validate_panel(
     )
     residual_calendar = None
     if strict:
-        # The residual IC is aligned to the same expected primary-horizon
-        # calendar as the raw IC, so both HAC inputs share one missing-data
-        # treatment.
-        residual_calendar = pd.DatetimeIndex(
-            oos.loc[oos[f"target_date_{primary_horizon}d"].notna(), "date"].unique()
-        ).sort_values()
+        # The residual IC shares the same expected primary-horizon calendar as
+        # the raw IC — built from the unfiltered market trading calendar — so
+        # both HAC inputs share one missing-data treatment.
+        residual_calendar = _expected_ic_calendar(
+            market_calendar, split["oos_start"], split["oos_end"], primary_horizon
+        )
     residual_summary = _ic_summary(
         residual_series * direction,
         ddof,

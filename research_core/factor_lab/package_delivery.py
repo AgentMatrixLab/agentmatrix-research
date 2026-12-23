@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from research_core.factor_lab.batch_validation import load_candidate_list
 from research_core.factor_lab.factor_catalog import (
     build_factor_catalog,
@@ -14,6 +16,9 @@ from research_core.factor_lab.factor_catalog import (
     index_from_results_root,
     write_factor_catalog,
 )
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+FROZEN_CONFIG_PATH = PROJECT_ROOT / "configs" / "validation_gates.yaml"
 
 
 class DeliveryPackagingError(ValueError):
@@ -40,27 +45,80 @@ def _artifact_files(entry: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _strict_block_reason(payload: dict[str, Any]) -> str | None:
+def _required_perturbation_multipliers(config_path: Path) -> list[Any]:
+    """Required perturbation multipliers declared by the evidence contract.
+
+    A strict package must verify every required variant, so an unparsable
+    contract or one without multipliers is itself a blocker rather than a
+    silent skip of the completeness check.
+    """
+    try:
+        payload = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise DeliveryPackagingError(
+            f"strict delivery: cannot read the perturbation evidence contract at {config_path}: {exc}"
+        ) from exc
+    multipliers = (payload or {}).get("perturbation", {}).get("multipliers")
+    if not isinstance(multipliers, list) or not multipliers:
+        raise DeliveryPackagingError(
+            f"strict delivery: the evidence contract at {config_path} declares no "
+            "perturbation.multipliers, so required variants cannot be verified"
+        )
+    return multipliers
+
+
+def _strict_block_reason(
+    payload: dict[str, Any],
+    required_multipliers: list[Any] | None = None,
+) -> str | None:
     """Reason a validated factor may not enter a strict delivery package, or None.
 
     Strict mode refuses to ship: substituted/fallback factors, factors with
-    missing or unmeasured perturbation evidence, anything not run under
+    missing, empty or unmeasured perturbation evidence, anything not run under
     external_release with licensing confirmed, and results without an
-    executability declaration certified as executable. Missing evidence is
-    itself a blocker: a strict package never ships on absent fields. Preview
-    packaging (strict=False) is unchanged.
+    executability declaration certified as executable. Every required
+    perturbation multiplier from the evidence contract must carry a valid
+    measurement record; missing evidence is itself a blocker and the reason
+    names the specific variant. A strict package never ships on absent fields.
+    Preview packaging (strict=False) is unchanged.
     """
     if payload.get("fallback_reason") or payload.get("substitution"):
         return "strict delivery: the factor result carries a fallback/substitution record and is not deliverable"
     perturbation = payload.get("perturbation")
-    if not isinstance(perturbation, dict) or not perturbation:
+    if isinstance(perturbation, dict) and perturbation.get("measured") is False:
+        named = perturbation.get("unmeasured_variants")
+        if not named:
+            wrapped = perturbation.get("variants")
+            named = sorted(str(key) for key in wrapped) if isinstance(wrapped, dict) else []
+        return (
+            "strict delivery: parameter-perturbation evidence is explicitly unmeasured "
+            f"for variants {sorted(named)}; a factor without measured perturbation "
+            "variants is not deliverable"
+        )
+    variants = perturbation
+    if isinstance(perturbation, dict) and isinstance(perturbation.get("variants"), dict):
+        variants = perturbation["variants"]
+    if not isinstance(variants, dict) or not variants:
         return (
             "strict delivery: parameter-perturbation evidence is missing entirely; "
             "a factor without measured perturbation variants is not deliverable"
         )
+    if required_multipliers is not None:
+        incomplete = []
+        for multiplier in required_multipliers:
+            key = str(multiplier)
+            record = variants.get(key)
+            if not isinstance(record, dict) or not record or record.get("measured") is False:
+                incomplete.append(key)
+        if incomplete:
+            return (
+                "strict delivery: required perturbation variants "
+                f"{sorted(incomplete)} are missing, empty or explicitly unmeasured; "
+                "every required variant needs a valid measurement record"
+            )
     unmeasured = [
         key
-        for key, value in perturbation.items()
+        for key, value in variants.items()
         if isinstance(value, dict) and value.get("measured") is False
     ]
     if unmeasured:
@@ -89,6 +147,7 @@ def build_delivery_package(
     candidates_path: str | Path | None = None,
     copy_artifacts: bool = True,
     strict: bool = False,
+    config_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Assemble a delivery package that contains **only** validated factors.
 
@@ -96,10 +155,13 @@ def build_delivery_package(
     reason so the exclusions are auditable, but none of their artifacts are copied in.
 
     With ``strict=True`` the package additionally refuses every validated factor whose
-    result payload shows a fallback/substitution, unmeasured perturbation evidence, a
-    non-external release classification, unconfirmed licensing, or no executability
-    certification; each refusal is recorded as an auditable exclusion. The default
-    (strict=False) keeps the preview behaviour unchanged.
+    result payload shows a fallback/substitution, missing/empty/unmeasured perturbation
+    evidence, a non-external release classification, unconfirmed licensing, or no
+    executability certification; each refusal is recorded as an auditable exclusion.
+    Strict packaging verifies every required perturbation multiplier against the
+    evidence contract: ``config_path`` selects the contract (default: the frozen
+    ``configs/validation_gates.yaml``). The default (strict=False) keeps the preview
+    behaviour unchanged.
     """
     if batch_manifest is not None and results_root is not None:
         raise DeliveryPackagingError("pass either batch_manifest or results_root, not both")
@@ -125,6 +187,12 @@ def build_delivery_package(
         risk_ids |= {
             candidate.factor_id for candidate in load_candidate_list(candidates_path) if candidate.risk_exposure
         }
+
+    required_multipliers: list[Any] | None = None
+    if strict:
+        required_multipliers = _required_perturbation_multipliers(
+            Path(config_path) if config_path is not None else FROZEN_CONFIG_PATH
+        )
 
     included: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
@@ -163,7 +231,7 @@ def build_delivery_package(
                     payload = json.loads(Path(result_path).read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
                     payload = {}
-            block_reason = _strict_block_reason(payload)
+            block_reason = _strict_block_reason(payload, required_multipliers)
             if block_reason is not None:
                 excluded.append(
                     {

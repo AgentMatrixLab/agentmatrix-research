@@ -405,7 +405,7 @@ def test_strict_delivery_blocks_substituted_and_preview_results(tmp_path: Path) 
         "substitution": None,
         "release_classification": "external_release",
         "license_checked": True,
-        "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": True}},
+        "perturbation": {"0.8": {"measured": True}, "1.2": {"measured": True}},
         # Revision round 2: strict packaging also demands a complete
         # executability certification, so the clean fixture declares one.
         "executability": {"certified": True},
@@ -417,7 +417,7 @@ def test_strict_delivery_blocks_substituted_and_preview_results(tmp_path: Path) 
         "substitution": {"requested": "turnover_20d", "actual": "avg_amount_log", "deliverable": False},
         "release_classification": "external_release",
         "license_checked": True,
-        "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": True}},
+        "perturbation": {"0.8": {"measured": True}, "1.2": {"measured": True}},
     }
     results_root = tmp_path / "results"
     _write_result_dir(results_root, "clean_factor", clean_payload)
@@ -450,7 +450,7 @@ def test_strict_delivery_blocks_unmeasured_perturbation(tmp_path: Path) -> None:
         "substitution": None,
         "release_classification": "external_release",
         "license_checked": True,
-        "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": False}},
+        "perturbation": {"0.8": {"measured": True}, "1.2": {"measured": False}},
     }
     results_root = tmp_path / "results"
     _write_result_dir(results_root, "unmeasured_factor", payload)
@@ -479,7 +479,7 @@ def test_strict_delivery_requires_certified_and_complete_perturbation_evidence(t
         "substitution": None,
         "release_classification": "external_release",
         "license_checked": True,
-        "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": True}},
+        "perturbation": {"0.8": {"measured": True}, "1.2": {"measured": True}},
         "executability": {"certified": True},
     }
     no_executability = {**complete_payload}
@@ -749,3 +749,178 @@ def monkeypatch_argv(argv: list[str]) -> None:
     import sys
 
     sys.argv = argv
+
+
+# ─────────────── Revision round 3: packaging variant completeness + expected calendar ───────────────
+
+
+def _packaging_config(tmp_path: Path, multipliers: list[float]) -> Path:
+    path = tmp_path / "packaging_gates.yaml"
+    path.write_text(
+        yaml.safe_dump({"perturbation": {"multipliers": multipliers}}, sort_keys=False),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _deliverable_payload(perturbation: dict) -> dict:
+    return {
+        "status": "validated",
+        "failed_gates": [],
+        "fallback_reason": None,
+        "substitution": None,
+        "release_classification": "external_release",
+        "license_checked": True,
+        "perturbation": perturbation,
+        "executability": {"certified": True},
+    }
+
+
+def test_strict_delivery_checks_required_perturbation_variants(tmp_path: Path) -> None:
+    """Strict packaging verifies every required perturbation multiplier from the
+    configured evidence contract: a payload missing a required variant, carrying
+    an empty record, or explicitly unmeasured is excluded with the specific
+    variant named; a complete measured record set is deliverable and preview
+    mode is unchanged."""
+    config_path = _packaging_config(tmp_path, [0.5, 2.0])
+    complete = _deliverable_payload({"0.5": {"measured": True}, "2.0": {"measured": True}})
+    missing_variant = _deliverable_payload({"0.5": {"measured": True}})
+    empty_record = _deliverable_payload({"0.5": {}, "2.0": {"measured": True}})
+    # The pipeline wraps unmeasured evidence in a measured=False envelope that
+    # names the missing factor variant.
+    unmeasured_wrapped = _deliverable_payload(
+        {
+            "measured": False,
+            "unmeasured_variants": ["reversal_1m|window=26"],
+            "reason": "the precomputed factor export does not provide the perturbed parameterization",
+            "variants": {"0.5": {"measured": True}},
+        }
+    )
+
+    results_root = tmp_path / "results"
+    _write_result_dir(results_root, "complete_factor", complete)
+    _write_result_dir(results_root, "missing_variant", missing_variant)
+    _write_result_dir(results_root, "empty_record", empty_record)
+    _write_result_dir(results_root, "unmeasured_wrapped", unmeasured_wrapped)
+
+    lenient = build_delivery_package(
+        output_dir=tmp_path / "preview_package", results_root=results_root, copy_artifacts=False
+    )
+    strict = build_delivery_package(
+        output_dir=tmp_path / "strict_package",
+        results_root=results_root,
+        copy_artifacts=False,
+        strict=True,
+        config_path=config_path,
+    )
+
+    # Preview mode is unchanged: everything validated is included.
+    assert lenient["counts"]["included"] == 4
+    assert strict["counts"]["included"] == 1
+    assert [row["factor_id"] for row in strict["included_factors"]] == ["complete_factor"]
+    excluded = {row["factor_id"]: row for row in strict["excluded_factors"]}
+    # The exclusion reason names the specific missing/unmeasured variant.
+    assert "2.0" in excluded["missing_variant"]["reason"]
+    assert "0.5" in excluded["empty_record"]["reason"]
+    assert "reversal_1m|window=26" in excluded["unmeasured_wrapped"]["reason"]
+
+
+def test_strict_delivery_defaults_to_frozen_config_multipliers(tmp_path: Path) -> None:
+    """Without an explicit config the strict packaging contract is the frozen
+    gate configuration: its perturbation multipliers are the required set."""
+    frozen_multipliers = yaml.safe_load(
+        CONFIG_PATH.read_text(encoding="utf-8")
+    )["perturbation"]["multipliers"]
+    assert frozen_multipliers, "frozen config must declare perturbation multipliers"
+
+    complete = _deliverable_payload(
+        {str(m): {"measured": True} for m in frozen_multipliers}
+    )
+    incomplete = _deliverable_payload(
+        {str(m): {"measured": True} for m in frozen_multipliers[:-1]}
+    ) if len(frozen_multipliers) > 1 else _deliverable_payload({})
+
+    results_root = tmp_path / "results"
+    _write_result_dir(results_root, "complete_factor", complete)
+    _write_result_dir(results_root, "incomplete_factor", incomplete)
+
+    strict = build_delivery_package(
+        output_dir=tmp_path / "strict_package",
+        results_root=results_root,
+        copy_artifacts=False,
+        strict=True,
+    )
+    assert strict["counts"]["included"] == 1
+    assert [row["factor_id"] for row in strict["included_factors"]] == ["complete_factor"]
+    excluded = {row["factor_id"]: row for row in strict["excluded_factors"]}
+    assert str(frozen_multipliers[-1]) in excluded["incomplete_factor"]["reason"]
+
+
+def test_strict_hac_expected_calendar_counts_fully_ineligible_day(
+    tmp_path: Path, test_config: dict
+) -> None:
+    """A day inside the frozen OOS window whose whole cross-section is
+    ineligible (e.g. every code suspended) is a missing observation on the
+    expected calendar built from the unfiltered market calendar: the HAC input
+    keeps the gap instead of silently compressing the series."""
+    panel = _direction_panel()
+    oos_start = pd.Timestamp(test_config["split"]["oos_start"])
+    oos_dates = sorted(d for d in panel["date"].unique() if d >= oos_start)
+    gap_date = pd.Timestamp(oos_dates[30])
+    panel = panel.copy()
+    panel.loc[panel["date"] == gap_date, "is_suspended"] = True
+    # The unfiltered panel still carries the day, so it is on the market
+    # calendar; eligibility filtering alone must not erase the expectation.
+    assert (panel["date"] == gap_date).any()
+
+    factor_file = _direction_factor_file(tmp_path, panel, test_config)
+    factor_set = load_precomputed_factors(factor_file)
+
+    config = copy.deepcopy(test_config)
+    config["output"]["root"] = str(tmp_path / "runs")
+    config["data"]["cache_enabled"] = False
+    config_path = tmp_path / "gates.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    execute_validation("reversal_1m", config_path=config_path, panel=panel, precomputed=factor_set, strict=True)
+    result = json.loads(
+        (tmp_path / "runs" / "reversal_1m" / "validation_result.json").read_text(encoding="utf-8")
+    )
+    primary = int(config["forward_returns"]["primary_horizon"])
+    summary = result["rank_ic"][f"{primary}d"]
+    alignment = summary["calendar_alignment"]
+    assert alignment["expected_days"] > alignment["evaluated_days"]
+    assert alignment["missing_days"] >= 1
+    hac = summary["hac"]
+    assert hac.get("error") is not None
+    assert hac["significant"] is False
+
+
+def test_strict_hac_target_beyond_window_end_is_not_an_expected_day(
+    tmp_path: Path, test_config: dict
+) -> None:
+    """Dates whose target day crosses the frozen OOS end are not evaluable days
+    on the expected calendar: they are neither evaluated nor counted missing,
+    so a clean panel aligns exactly and the HAC test runs on a gapless series."""
+    panel = _direction_panel()
+    factor_file = _direction_factor_file(tmp_path, panel, test_config)
+    factor_set = load_precomputed_factors(factor_file)
+
+    config = copy.deepcopy(test_config)
+    config["output"]["root"] = str(tmp_path / "runs")
+    config["data"]["cache_enabled"] = False
+    config_path = tmp_path / "gates.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    execute_validation("reversal_1m", config_path=config_path, panel=panel, precomputed=factor_set, strict=True)
+    result = json.loads(
+        (tmp_path / "runs" / "reversal_1m" / "validation_result.json").read_text(encoding="utf-8")
+    )
+    primary = int(config["forward_returns"]["primary_horizon"])
+    summary = result["rank_ic"][f"{primary}d"]
+    alignment = summary["calendar_alignment"]
+    assert alignment["missing_days"] == 0
+    assert alignment["expected_days"] == alignment["evaluated_days"]
+    hac = summary["hac"]
+    assert hac.get("error") is None
+    assert hac["n"] == alignment["expected_days"]
