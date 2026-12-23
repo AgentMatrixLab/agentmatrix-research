@@ -619,6 +619,7 @@ def _ic_summary(
     *,
     strict: bool = False,
     overlap_periods: int | None = None,
+    calendar_days: pd.DatetimeIndex | None = None,
 ) -> dict[str, Any]:
     clean = series.replace([np.inf, -np.inf], np.nan).dropna()
     mean = float(clean.mean()) if len(clean) else float("nan")
@@ -648,7 +649,21 @@ def _ic_summary(
         # calendar, so a gappy series is reported as a HAC failure reason
         # instead of a silently inflated p-value.
         summary["t_method"] = "ordinary"
-        summary["hac"] = newey_west_t_test(series, overlap_periods=overlap_periods)
+        hac_series = series
+        if calendar_days is not None:
+            # Strict calendar alignment: the HAC input is reindexed onto the
+            # trading days this horizon was supposed to be evaluated on.
+            # Missing observations stay in the series as gaps (they are never
+            # silently compressed away) and the alignment is reported.
+            expected = pd.DatetimeIndex(calendar_days)
+            missing = expected.difference(series.index)
+            summary["calendar_alignment"] = {
+                "expected_days": int(len(expected)),
+                "evaluated_days": int(len(series)),
+                "missing_days": int(len(missing)),
+            }
+            hac_series = series.reindex(expected)
+        summary["hac"] = newey_west_t_test(hac_series, overlap_periods=overlap_periods)
     return summary
 
 
@@ -1074,8 +1089,22 @@ def validate_panel(
             minimum_cross_section=minimum_cross_section,
         )
         oos_ic_series[horizon] = series
+        calendar_days = None
+        if strict:
+            # Strict calendar alignment: the days this horizon was supposed to
+            # be evaluated on are the OOS dates whose label is defined. A date
+            # whose cross-section fell below the minimum is a missing
+            # observation on that calendar, not a shorter series.
+            target_col = f"target_date_{horizon}d"
+            calendar_days = pd.DatetimeIndex(
+                oos.loc[oos[target_col].notna(), "date"].unique()
+            ).sort_values()
         rank_ic[f"{horizon}d"] = _ic_summary(
-            series * direction, ddof, strict=strict, overlap_periods=horizon
+            series * direction,
+            ddof,
+            strict=strict,
+            overlap_periods=horizon,
+            calendar_days=calendar_days,
         )
 
     coverage_by_date = oos.groupby("date")["factor_value"].apply(lambda values: float(values.notna().mean()))
@@ -1096,7 +1125,21 @@ def validate_panel(
         primary_return,
         minimum_cross_section=minimum_cross_section,
     )
-    residual_summary = _ic_summary(residual_series * direction, ddof)
+    residual_calendar = None
+    if strict:
+        # The residual IC is aligned to the same expected primary-horizon
+        # calendar as the raw IC, so both HAC inputs share one missing-data
+        # treatment.
+        residual_calendar = pd.DatetimeIndex(
+            oos.loc[oos[f"target_date_{primary_horizon}d"].notna(), "date"].unique()
+        ).sort_values()
+    residual_summary = _ic_summary(
+        residual_series * direction,
+        ddof,
+        strict=strict,
+        overlap_periods=primary_horizon,
+        calendar_days=residual_calendar,
+    )
     raw_primary_mean = rank_ic[f"{primary_horizon}d"]["mean"]
     raw_primary_unoriented_mean = float(oos_ic_series[primary_horizon].mean())
     residual_mean = residual_summary["mean"]
@@ -1384,6 +1427,7 @@ def execute_validation(
     delisted_codes: set[str] | None = None,
     integrity_required: bool = False,
     strict: bool = False,
+    include_result_payload: bool = False,
 ) -> dict[str, Any]:
     if segment not in SEGMENTS:
         raise ValueError(f"segment must be one of {SEGMENTS}, got {segment!r}")
@@ -1569,7 +1613,7 @@ def execute_validation(
     _write_json(paths.result, result_safe, precision=precision)
     _write_json(paths.manifest, manifest, precision=precision)
     paths.report.write_text(_report_markdown(result_safe), encoding="utf-8")
-    return {
+    outcome: dict[str, Any] = {
         "status": result_safe["status"],
         "factor_id": result_safe["factor_id"],
         "failed_gates": result_safe["failed_gates"],
@@ -1580,3 +1624,11 @@ def execute_validation(
         },
         "manifest": manifest,
     }
+    if include_result_payload:
+        # The persisted artifact is rounded to the configured float precision;
+        # callers that must decide on the unrounded numbers (e.g. the strict
+        # batch-level BHY correction) get the in-memory payload here. The
+        # unrounded payload is for downstream decisions only and never
+        # replaces the sealed on-disk artifact.
+        outcome["result_payload"] = result
+    return outcome

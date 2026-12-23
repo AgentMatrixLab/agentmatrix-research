@@ -406,6 +406,9 @@ def test_strict_delivery_blocks_substituted_and_preview_results(tmp_path: Path) 
         "release_classification": "external_release",
         "license_checked": True,
         "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": True}},
+        # Revision round 2: strict packaging also demands a complete
+        # executability certification, so the clean fixture declares one.
+        "executability": {"certified": True},
     }
     substituted_payload = {
         "status": "validated",
@@ -460,3 +463,289 @@ def test_strict_delivery_blocks_unmeasured_perturbation(tmp_path: Path) -> None:
     )
     assert package["counts"]["included"] == 0
     assert "unmeasured" in package["excluded_factors"][0]["reason"]
+
+
+# ─────────────── Revision round 2: strict packaging, HAC calendar, BHY family ───────────────
+
+
+def test_strict_delivery_requires_certified_and_complete_perturbation_evidence(tmp_path: Path) -> None:
+    """Strict packaging excludes factors whose result payload lacks the
+    executability certification or any required perturbation evidence; the
+    preview packaging keeps accepting them."""
+    complete_payload = {
+        "status": "validated",
+        "failed_gates": [],
+        "fallback_reason": None,
+        "substitution": None,
+        "release_classification": "external_release",
+        "license_checked": True,
+        "perturbation": {"0.5": {"measured": True}, "2.0": {"measured": True}},
+        "executability": {"certified": True},
+    }
+    no_executability = {**complete_payload}
+    no_executability.pop("executability")
+    uncertified = {**complete_payload, "executability": {"certified": False}}
+    no_perturbation = {**complete_payload}
+    no_perturbation.pop("perturbation")
+
+    results_root = tmp_path / "results"
+    _write_result_dir(results_root, "complete_factor", complete_payload)
+    _write_result_dir(results_root, "missing_executability", no_executability)
+    _write_result_dir(results_root, "uncertified_executability", uncertified)
+    _write_result_dir(results_root, "missing_perturbation", no_perturbation)
+
+    lenient = build_delivery_package(
+        output_dir=tmp_path / "preview_package", results_root=results_root, copy_artifacts=False
+    )
+    strict = build_delivery_package(
+        output_dir=tmp_path / "strict_package",
+        results_root=results_root,
+        copy_artifacts=False,
+        strict=True,
+    )
+
+    # Preview mode is unchanged: everything validated is included.
+    assert lenient["counts"]["included"] == 4
+    assert strict["counts"]["included"] == 1
+    assert [row["factor_id"] for row in strict["included_factors"]] == ["complete_factor"]
+    excluded = {row["factor_id"]: row for row in strict["excluded_factors"]}
+    assert "executability" in excluded["missing_executability"]["reason"]
+    assert "certified" in excluded["uncertified_executability"]["reason"]
+    assert "perturbation" in excluded["missing_perturbation"]["reason"]
+
+
+def test_strict_hac_input_is_aligned_to_expected_trading_calendar(
+    tmp_path: Path, test_config: dict
+) -> None:
+    """A date whose cross-section is below the minimum is a missing observation
+    on the expected calendar: the HAC input keeps the gap and reports it
+    instead of silently compressing the series."""
+    panel = _direction_panel()
+    # Remove most codes from one OOS date so its daily RankIC cannot be
+    # computed (below minimum_ic_cross_section) while its label is defined.
+    oos_dates = sorted(panel.loc[panel["date"] >= pd.Timestamp(test_config["split"]["oos_start"]), "date"].unique())
+    gap_date = pd.Timestamp(oos_dates[30])
+    keep = panel["date"] != gap_date
+    few = panel["code"].isin(panel["code"].unique()[:2])
+    panel = panel[keep | few].reset_index(drop=True)
+
+    factor_file = _direction_factor_file(tmp_path, panel, test_config)
+    factor_set = load_precomputed_factors(factor_file)
+
+    config = copy.deepcopy(test_config)
+    config["output"]["root"] = str(tmp_path / "runs")
+    config["data"]["cache_enabled"] = False
+    config_path = tmp_path / "gates.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+    execute_validation("reversal_1m", config_path=config_path, panel=panel, precomputed=factor_set, strict=True)
+    result = json.loads(
+        (tmp_path / "runs" / "reversal_1m" / "validation_result.json").read_text(encoding="utf-8")
+    )
+    primary = int(config["forward_returns"]["primary_horizon"])
+    summary = result["rank_ic"][f"{primary}d"]
+    hac = summary["hac"]
+    alignment = summary["calendar_alignment"]
+    assert alignment["expected_days"] > alignment["evaluated_days"]
+    assert alignment["missing_days"] >= 1
+    assert hac.get("error") is not None
+    assert hac["significant"] is False
+
+
+def test_bhy_uses_unrounded_pvalues_and_never_marks_failed_items_significant() -> None:
+    """The BHY decision uses the unrounded p-value; factors whose overall run
+    failed stay in the family but can never be marked significant."""
+    # 1/60 sits exactly on the BHY boundary for m=2 (1/(2*1.5)*0.05 = 1/60).
+    # Rounded to the persisted 12-decimal precision it would land above the
+    # threshold and escape rejection; the unrounded value must not.
+    boundary_p = 1.0 / 60.0
+    rounded_p = round(boundary_p, 12)
+    assert rounded_p > boundary_p  # the rounding artefact this test guards against
+
+    entries = [
+        {"factor_id": "boundary_factor", "status": "validated", "artifacts": {"result": "unused"}},
+        {"factor_id": "failed_factor", "status": "rejected", "artifacts": {"result": "unused"}},
+    ]
+    evidence = strict_multiple_testing_evidence(
+        entries,
+        candidate_count=2,
+        primary_horizon=10,
+        unrounded_pvalues={"boundary_factor": boundary_p, "failed_factor": 0.001},
+        factor_status={"boundary_factor": "validated", "failed_factor": "rejected"},
+    )
+    assert evidence["n_submitted"] == 2
+    assert evidence["family_size"] == 2
+    assert evidence["significant"]["boundary_factor"] is True
+    # The failed factor keeps its (small) p-value in the family evidence but is
+    # never a significant finding while its own run is not validated.
+    assert evidence["significant"]["failed_factor"] is False
+    assert evidence["not_eligible_factor_ids"] == ["failed_factor"]
+
+
+def test_cli_strict_rejects_counterexample_and_accepts_legitimate_control(
+    tmp_path: Path, test_config: dict, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Public-entry retest through the CLI: the sign-flipped counterexample is
+    refused by the strict OOS direction check while the legitimate control is
+    not, and both runs go through the same public command."""
+    import research_core.factor_lab.cli as cli
+
+    panel = _direction_panel()
+
+    # validate writes under config["output"]["root"]; two runs must not share
+    # one root or the second result would overwrite the first artifact.
+    config_paths: dict[str, Path] = {}
+    for name in ("control", "counterexample"):
+        run_config = copy.deepcopy(test_config)
+        run_config["output"]["root"] = str(tmp_path / f"runs_{name}")
+        run_config["data"]["cache_enabled"] = False
+        config_path = tmp_path / f"gates_{name}.yaml"
+        config_path.write_text(yaml.safe_dump(run_config, sort_keys=False), encoding="utf-8")
+        config_paths[name] = config_path
+
+    control_factor = _oriented_factor_file(tmp_path, panel, test_config, "control", oos_sign=1.0)
+    # The counterexample flips sign out of sample: its OOS mean is negative
+    # after training-direction orientation, which the strict direction check
+    # must refuse no matter how large the magnitude is.
+    counterexample_factor = _oriented_factor_file(
+        tmp_path, panel, test_config, "counterexample", oos_sign=-1.0
+    )
+
+    runs = {
+        "control": (control_factor, panel_file_for(panel, tmp_path, "control")),
+        "counterexample": (
+            counterexample_factor,
+            panel_file_for(panel, tmp_path, "counterexample"),
+        ),
+    }
+    for name, (factor_file, panel_file) in runs.items():
+        argv = [
+            "factor_lab",
+            "validate",
+            "--factor",
+            "reversal_1m",
+            "--config",
+            str(config_paths[name]),
+            "--panel-file",
+            str(panel_file),
+            "--factor-file",
+            str(factor_file),
+            "--strict",
+        ]
+        monkeypatch_argv(argv)
+        try:
+            cli.main()
+        except SystemExit as exc:  # CLI errors must not be silently swallowed
+            raise AssertionError(f"CLI run failed for {name}: {exc}") from exc
+        captured = capsys.readouterr().out
+        assert "reversal_1m" in captured
+
+    control_payload = json.loads(
+        (tmp_path / "runs_control" / "reversal_1m" / "validation_result.json").read_text(encoding="utf-8")
+    )
+    counterexample_payload = json.loads(
+        (tmp_path / "runs_counterexample" / "reversal_1m" / "validation_result.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert counterexample_payload["status"] == "rejected"
+    assert "rank_ic" in counterexample_payload["failed_gates"]
+    counterexample_rank_ic = next(
+        gate for gate in counterexample_payload["gates"] if gate["name"] == "rank_ic"
+    )
+    assert counterexample_rank_ic["actual"]["strict_direction_check"] is False
+
+    # The legitimate control is not refused by the direction check: whatever
+    # the other synthetic gates decide about this artificial panel, its OOS
+    # direction is accepted and the rank_ic gate itself is not what fails.
+    control_rank_ic = next(gate for gate in control_payload["gates"] if gate["name"] == "rank_ic")
+    assert control_rank_ic["actual"]["strict_direction_check"] is True
+    assert "rank_ic" not in control_payload["failed_gates"]
+
+
+def _oriented_factor_file(
+    tmp_path: Path,
+    panel: pd.DataFrame,
+    config: dict,
+    name: str,
+    *,
+    oos_sign: float,
+) -> Path:
+    """Export reversal_1m base values plus both perturbation variants.
+
+    Train-period values are plain code ranks; OOS values carry the requested
+    sign plus deterministic noise so the daily OOS IC varies instead of being
+    a degenerate constant series. The variant columns (windows 18 and 26, the
+    0.8/1.2 perturbations of the declared window 22) keep the same OOS sign so
+    the parameter-perturbation gate is measured rather than unmeasured.
+    """
+    dates = pd.to_datetime(panel["date"]).dt.normalize()
+    train_end = pd.Timestamp(config["split"]["train_end"])
+    rank_by_code = {code: rank for rank, code in enumerate(sorted(panel["code"].unique()))}
+    ranks = panel["code"].map(rank_by_code).to_numpy(float)
+    frames = []
+    for factor_name, seed in (
+        ("reversal_1m", 7),
+        ("reversal_1m|window=18", 18),
+        ("reversal_1m|window=26", 26),
+    ):
+        noise = np.random.default_rng(seed).normal(0.0, 5.0, size=len(ranks))
+        values = np.where(dates <= train_end, ranks, oos_sign * ranks + noise)
+        frames.append(
+            pd.DataFrame(
+                {
+                    "date": dates.to_numpy(),
+                    "code": panel["code"].to_numpy(),
+                    "factor_name": factor_name,
+                    "value": values,
+                }
+            )
+        )
+    table = pd.concat(frames, ignore_index=True)
+    path = tmp_path / f"{name}_factor.parquet"
+    table.to_parquet(path, index=False)
+    window = int(config["factor"]["definitions"]["reversal_1m"]["window"])
+    Path(f"{path}.json").write_text(
+        json.dumps(
+            {
+                "source": "TEST_ONLY_SYNTHETIC",
+                "dataset": "factor_values",
+                "data_start": table["date"].min().date().isoformat(),
+                "data_end": table["date"].max().date().isoformat(),
+                "row_count": int(len(table)),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "factors": {"reversal_1m": {"window": window}},
+                "value_definition": "TEST_ONLY; oriented ranks with noise, not a real factor",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def panel_file_for(panel: pd.DataFrame, tmp_path: Path, name: str) -> Path:
+    import hashlib
+
+    path = tmp_path / f"{name}_panel.parquet"
+    panel.to_parquet(path, index=False)
+    Path(f"{path}.json").write_text(
+        json.dumps(
+            {
+                "source": "TEST_ONLY_SYNTHETIC",
+                "dataset": "validation_panel",
+                "data_start": panel["date"].min().date().isoformat(),
+                "data_end": panel["date"].max().date().isoformat(),
+                "row_count": int(len(panel)),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "price_basis": "TEST_ONLY",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def monkeypatch_argv(argv: list[str]) -> None:
+    import sys
+
+    sys.argv = argv

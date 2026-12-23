@@ -44,13 +44,20 @@ def _strict_block_reason(payload: dict[str, Any]) -> str | None:
     """Reason a validated factor may not enter a strict delivery package, or None.
 
     Strict mode refuses to ship: substituted/fallback factors, factors with
-    unmeasured perturbation variants, anything not run under external_release
-    with licensing confirmed, and results not certified as executable. Preview
+    missing or unmeasured perturbation evidence, anything not run under
+    external_release with licensing confirmed, and results without an
+    executability declaration certified as executable. Missing evidence is
+    itself a blocker: a strict package never ships on absent fields. Preview
     packaging (strict=False) is unchanged.
     """
     if payload.get("fallback_reason") or payload.get("substitution"):
         return "strict delivery: the factor result carries a fallback/substitution record and is not deliverable"
-    perturbation = payload.get("perturbation") or {}
+    perturbation = payload.get("perturbation")
+    if not isinstance(perturbation, dict) or not perturbation:
+        return (
+            "strict delivery: parameter-perturbation evidence is missing entirely; "
+            "a factor without measured perturbation variants is not deliverable"
+        )
     unmeasured = [
         key
         for key, value in perturbation.items()
@@ -64,7 +71,12 @@ def _strict_block_reason(payload: dict[str, Any]) -> str | None:
             "licensing explicitly checked"
         )
     executability = payload.get("executability")
-    if executability is not None and executability.get("certified") is not True:
+    if executability is None:
+        return (
+            "strict delivery: the result carries no executability declaration, so it "
+            "cannot be certified as executable (fixed-cost research scenario)"
+        )
+    if executability.get("certified") is not True:
         return "strict delivery: the result is not certified as executable (fixed-cost research scenario)"
     return None
 
