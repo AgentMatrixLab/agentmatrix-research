@@ -647,6 +647,18 @@ def _portfolio_metrics(
     direction: float,
     config: dict[str, Any],
 ) -> dict[str, Any]:
+    """Portfolio statistics with signal-first membership (algorithm version 2).
+
+    Membership and weights are frozen from the T-day signal alone; missing
+    forward returns never change membership and never substitute another
+    security. Missing-return treatment: a period's directional return is the
+    equal-weight mean over the *selected* members that have a valid return;
+    when a whole leg is unpriceable — or the signal cross-section is constant —
+    the period's directional return is unavailable (``gross_return=None``) and
+    is excluded from the return aggregates. It is never filled with 0 and never
+    triggers re-selection. Every evaluated period records its selected holdings
+    and coverage, including periods whose returns are missing.
+    """
     portfolio = config["portfolio"]
     quantiles = int(portfolio["quantiles"])
     stride = int(portfolio["rebalance_stride"])
@@ -664,6 +676,27 @@ def _portfolio_metrics(
         if len(group) < quantiles:
             continue
         group["_signal"] = direction * group[factor_col]
+        if group["_signal"].nunique() == 1:
+            # A constant cross-section carries no directional information: the
+            # period is recorded without a directional return instead of
+            # manufacturing an arbitrary, row-order dependent split.
+            rows.append(
+                {
+                    "date": pd.Timestamp(date),
+                    "return_status": "constant_signal",
+                    "gross_return": None,
+                    "net_return": None,
+                    "turnover": None,
+                    "long_holdings": [],
+                    "short_holdings": [],
+                    "coverage": {"selected": int(len(group)), "with_return": 0, "missing_returns": 0},
+                    "missing_return_observations": 0,
+                }
+            )
+            continue
+        # Ties are broken by code, not by input row order, so a shuffled panel
+        # selects exactly the same members.
+        group = group.sort_values(["_signal", "code"], kind="mergesort")
         group["_bucket"] = pd.qcut(
             group["_signal"].rank(method="first"),
             quantiles,
@@ -678,23 +711,49 @@ def _portfolio_metrics(
         short_returns = group.loc[group["code"].isin(short_codes), return_col]
         long_valid = long_returns.dropna()
         short_valid = short_returns.dropna()
-        if long_valid.empty or short_valid.empty:
-            continue
-        gross = float(long_valid.mean())
-        gross -= float(short_valid.mean())
         missing_returns = int(long_returns.isna().sum() + short_returns.isna().sum())
         if previous_long is None or previous_short is None:
-            turnover = 1.0
+            turnover: float | None = 1.0
         else:
             long_turnover = 1.0 - len(long_codes & previous_long) / max(len(previous_long), 1)
             short_turnover = 1.0 - len(short_codes & previous_short) / max(len(previous_short), 1)
             turnover = (long_turnover + short_turnover) / 2.0
+        coverage = {
+            "selected": int(len(long_codes) + len(short_codes)),
+            "with_return": int(len(long_valid) + len(short_valid)),
+            "missing_returns": missing_returns,
+        }
+        if long_valid.empty or short_valid.empty:
+            # One whole leg unpriceable: the selected holdings and coverage are
+            # still recorded; the directional return is unavailable, never 0.
+            # The portfolio was held, so it still updates the turnover base.
+            rows.append(
+                {
+                    "date": pd.Timestamp(date),
+                    "return_status": "missing_returns",
+                    "gross_return": None,
+                    "net_return": None,
+                    "turnover": float(turnover) if turnover is not None else None,
+                    "long_holdings": sorted(long_codes),
+                    "short_holdings": sorted(short_codes),
+                    "coverage": coverage,
+                    "missing_return_observations": missing_returns,
+                }
+            )
+            previous_long, previous_short = long_codes, short_codes
+            continue
+        gross = float(long_valid.mean())
+        gross -= float(short_valid.mean())
         rows.append(
             {
                 "date": pd.Timestamp(date),
+                "return_status": "ok",
                 "gross_return": gross,
-                "turnover": turnover,
+                "turnover": float(turnover) if turnover is not None else None,
                 "net_return": gross - turnover * cost,
+                "long_holdings": sorted(long_codes),
+                "short_holdings": sorted(short_codes),
+                "coverage": coverage,
                 "missing_return_observations": missing_returns,
             }
         )
@@ -703,7 +762,16 @@ def _portfolio_metrics(
     result = pd.DataFrame(rows)
     if result.empty:
         raise MissingDataError("No valid OOS portfolio observations were produced.")
-    net = result["net_return"]
+    # Return aggregates use only periods with an available directional return;
+    # periods with a constant signal or a wholly unpriceable leg are recorded
+    # but never contribute a fabricated 0.
+    valid = result.loc[result["gross_return"].notna()].reset_index(drop=True)
+    if valid.empty:
+        raise MissingDataError(
+            "Every evaluated period lacks a directional return (constant signal or "
+            "wholly unpriceable legs); no portfolio return statistic is computed."
+        )
+    net = valid["net_return"]
     periods_per_year = float(portfolio["annual_trading_days"]) / stride
     annualized = float((np.prod(1.0 + net) ** (periods_per_year / len(net))) - 1.0) if (net > -1.0).all() else -1.0
     annualized_vol = float(net.std(ddof=int(config["statistics"]["standard_deviation_ddof"])) * math.sqrt(periods_per_year))
@@ -712,14 +780,24 @@ def _portfolio_metrics(
     nav = pd.concat([pd.Series([1.0]), 1.0 + net], ignore_index=True).cumprod()
     max_drawdown = float((nav / nav.cummax() - 1.0).min())
     ratio = abs(max_drawdown) / annualized_vol if annualized_vol > 0 else float("inf")
+    turnover_series = pd.to_numeric(result["turnover"], errors="coerce").dropna()
     return {
+        "algorithm_version": 2,
         "observations": int(len(result)),
-        "gross_annualized": float((np.prod(1.0 + result["gross_return"]) ** (periods_per_year / len(result))) - 1.0),
+        "return_observations": int(len(valid)),
+        "missing_return_treatment": (
+            "membership frozen from the T-day signal; missing forward returns never "
+            "substitute securities; a period with a constant signal or a wholly "
+            "unpriceable leg records its holdings and coverage with gross_return=None "
+            "and is excluded from return aggregates"
+        ),
+        "periods": rows,
+        "gross_annualized": float((np.prod(1.0 + valid["gross_return"]) ** (periods_per_year / len(valid))) - 1.0),
         "net_annualized": annualized,
         "annualized_volatility": annualized_vol,
         "max_drawdown": max_drawdown,
         "dd_vol_ratio": ratio,
-        "mean_turnover": float(result["turnover"].mean()),
+        "mean_turnover": float(turnover_series.mean()) if len(turnover_series) else float("nan"),
         "round_trip_cost": cost,
         "missing_return_observations": int(result["missing_return_observations"].sum()),
     }

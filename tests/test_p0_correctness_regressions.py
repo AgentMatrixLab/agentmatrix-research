@@ -17,6 +17,7 @@ import yaml
 
 from research_core.factor_lab.batch_validation import run_batch
 from research_core.factor_lab.deterministic_validation import (
+    MissingDataError,
     _attach_forward_returns,
     _eligible_panel,
     _portfolio_metrics,
@@ -439,3 +440,220 @@ def test_substituted_factor_is_declared_and_not_deliverable(
     )
     with pytest.raises(Exception, match="substitut"):
         execute_validation("turnover_20d", config_path=external_path, panel=synthetic_panel)
+
+
+# ─────────────────── Revision round 2: signal-first portfolios ───────────────────
+
+
+def _rebalance_frame(dates: int = 3, short_leg_missing_on: int | None = None) -> pd.DataFrame:
+    """Synthetic panel with stable per-code factor ordering across dates.
+
+    With quantiles=5 and 20 names, each quintile holds 4 names; the long leg is
+    C16..C19 and the short leg is C00..C03.
+    """
+    date_index = pd.bdate_range("2020-01-01", periods=dates)
+    rows = []
+    for d_i, d in enumerate(date_index):
+        for i in range(20):
+            code = f"C{i:02d}"
+            ret = 0.01 if i < 10 else 0.02
+            if short_leg_missing_on is not None and d_i == short_leg_missing_on and i < 4:
+                ret = np.nan
+            rows.append(
+                {
+                    "date": d,
+                    "code": code,
+                    "factor_value": i / 20.0,
+                    "forward_return_10d": ret,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_tied_signal_membership_does_not_depend_on_row_order() -> None:
+    """Ties at the bucket boundary must be broken by code, not input order."""
+    config = _portfolio_config()
+
+    def build(seed: int) -> pd.DataFrame:
+        values = [0.0] * 6 + [0.5] * 8 + [1.0] * 6
+        frame = pd.DataFrame(
+            [
+                {
+                    "date": pd.Timestamp("2020-01-01"),
+                    "code": f"C{i:02d}",
+                    "factor_value": value,
+                    "forward_return_10d": 0.01,
+                }
+                for i, value in enumerate(values)
+            ]
+        )
+        return frame.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+    first = _portfolio_metrics(build(1), "factor_value", "forward_return_10d", 1.0, config)
+    second = _portfolio_metrics(build(99), "factor_value", "forward_return_10d", 1.0, config)
+    assert first["periods"][0]["long_holdings"] == second["periods"][0]["long_holdings"]
+    assert first["periods"][0]["short_holdings"] == second["periods"][0]["short_holdings"]
+    assert first["periods"][0]["gross_return"] == pytest.approx(second["periods"][0]["gross_return"])
+
+
+def test_constant_signal_reports_no_directional_return() -> None:
+    """An all-constant cross-section has no directional information: the period
+    is recorded without a directional return, whatever the input row order."""
+    config = _portfolio_config()
+    config["portfolio"]["rebalance_stride"] = 1
+
+    def build(seed: int, dates: int = 1, constant: bool = False) -> pd.DataFrame:
+        date_index = pd.bdate_range("2020-01-01", periods=dates)
+        frame = pd.DataFrame(
+            [
+                {
+                    "date": d,
+                    "code": f"C{i:02d}",
+                    # First date carries a real cross-section; later dates are
+                    # constant so the mixed case can be exercised. With
+                    # constant=True every date is constant.
+                    "factor_value": 0.42 if (constant or d_i > 0) else i / 20.0,
+                    "forward_return_10d": 0.01 * (i + 1),
+                }
+                for d_i, d in enumerate(date_index)
+                for i in range(20)
+            ]
+        )
+        return frame.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+    # A run with no directional return at all cannot produce portfolio
+    # statistics: it is blocked as missing evidence, never reported as 0.
+    with pytest.raises(MissingDataError):
+        _portfolio_metrics(build(3, constant=True), "factor_value", "forward_return_10d", 1.0, config)
+
+    # Mixed case: the constant period is recorded and excluded from aggregates.
+    metrics = _portfolio_metrics(build(3, dates=2), "factor_value", "forward_return_10d", 1.0, config)
+    assert metrics["observations"] == 2
+    assert metrics["return_observations"] == 1
+    constant_periods = [p for p in metrics["periods"] if p["return_status"] == "constant_signal"]
+    assert len(constant_periods) == 1
+    assert constant_periods[0]["gross_return"] is None
+
+    # Row order cannot change the recorded periods.
+    shuffled = _portfolio_metrics(build(17, dates=2), "factor_value", "forward_return_10d", 1.0, config)
+    assert [p["return_status"] for p in shuffled["periods"]] == [
+        p["return_status"] for p in metrics["periods"]
+    ]
+
+
+def test_whole_leg_missing_return_still_records_holdings_and_coverage() -> None:
+    """A period whose short leg is entirely unpriceable keeps its selected
+    holdings and coverage; adjacent periods are unaffected."""
+    config = _portfolio_config()
+    config["portfolio"]["rebalance_stride"] = 1
+    metrics = _portfolio_metrics(
+        _rebalance_frame(dates=3, short_leg_missing_on=1),
+        "factor_value",
+        "forward_return_10d",
+        1.0,
+        config,
+    )
+    periods = metrics["periods"]
+    assert len(periods) == 3
+
+    middle = periods[1]
+    assert middle["return_status"] == "missing_returns"
+    assert middle["gross_return"] is None
+    assert middle["short_holdings"] == ["C00", "C01", "C02", "C03"]
+    assert middle["long_holdings"] == ["C16", "C17", "C18", "C19"]
+    assert middle["coverage"]["selected"] == 8
+    assert middle["coverage"]["with_return"] == 4
+    assert middle["coverage"]["missing_returns"] == 4
+
+    # The neighbouring periods keep their own returns; the unpriceable middle
+    # period never contributes a fabricated 0 to any aggregate.
+    assert periods[0]["return_status"] == "ok"
+    assert periods[2]["return_status"] == "ok"
+    assert metrics["return_observations"] == 2
+    assert metrics["observations"] == 3
+
+    control = _portfolio_metrics(
+        _rebalance_frame(dates=3), "factor_value", "forward_return_10d", 1.0, config
+    )
+    # Turnover of the last period is unchanged: membership evolution is driven
+    # by holdings, not by return availability.
+    assert periods[2]["turnover"] == pytest.approx(control["periods"][2]["turnover"])
+    assert periods[2]["gross_return"] == pytest.approx(control["periods"][2]["gross_return"])
+
+
+def test_top_ranked_stock_missing_return_keeps_membership() -> None:
+    """The highest-scored name stays selected when its future price is gone;
+    no other security is promoted into its slot."""
+    config = _portfolio_config()
+    frame = _rebalance_frame(dates=1)
+    frame.loc[frame["code"] == "C19", "forward_return_10d"] = np.nan
+    metrics = _portfolio_metrics(frame, "factor_value", "forward_return_10d", 1.0, config)
+    period = metrics["periods"][0]
+    assert "C19" in period["long_holdings"]
+    assert period["long_holdings"] == ["C16", "C17", "C18", "C19"]
+    assert period["coverage"]["missing_returns"] == 1
+    # The directional return averages only the priced members of the leg.
+    assert period["gross_return"] == pytest.approx(0.02 - 0.01)
+    assert metrics["missing_return_observations"] == 1
+
+
+def test_report_long_short_ties_deterministic_and_constant_signal_unavailable() -> None:
+    """The evaluation-report spread breaks ties by code and reports no spread
+    for a constant cross-section, regardless of row order."""
+    dates = pd.bdate_range("2020-01-01", periods=1)
+
+    def build(seed: int, constant: bool) -> pd.DataFrame:
+        values = [1.0] * 8 if constant else [0.0] * 3 + [0.5] * 2 + [1.0] * 3
+        frame = pd.DataFrame(
+            [
+                {
+                    "date": dates[0],
+                    "code": f"C{i:02d}",
+                    "factor_value": value,
+                    "forward_return_1d": 0.01 * (i + 1),
+                }
+                for i, value in enumerate(values)
+            ]
+        )
+        return frame.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+    from research_core.factor_lab.evaluation import _daily_long_short_spreads
+
+    tied_a = _daily_long_short_spreads(build(5, constant=False), "factor_value", "forward_return_1d")
+    tied_b = _daily_long_short_spreads(build(23, constant=False), "factor_value", "forward_return_1d")
+    assert len(tied_a) == 1 and len(tied_b) == 1
+    assert tied_a.iloc[0] == pytest.approx(tied_b.iloc[0])
+
+    constant = _daily_long_short_spreads(build(5, constant=True), "factor_value", "forward_return_1d")
+    assert len(constant) == 0
+
+
+def test_internal_quantile_summary_ignores_row_order_and_constant_signal() -> None:
+    """The internal-validation quantile path freezes membership by factor with
+    code tie-breaking and reports no long-short spread for a constant signal."""
+    from research_core.factor_lab.internal_validation import _quantile_summary
+
+    dates = pd.bdate_range("2020-01-01", periods=1)
+
+    def build(seed: int, constant: bool) -> pd.DataFrame:
+        values = [1.0] * 8 if constant else [0.0] * 3 + [0.5] * 2 + [1.0] * 3
+        frame = pd.DataFrame(
+            [
+                {
+                    "date": dates[0],
+                    "code": f"C{i:02d}",
+                    "factor_value": value,
+                    "forward_return": 0.01 * (i + 1),
+                }
+                for i, value in enumerate(values)
+            ]
+        )
+        return frame.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+    tied_a, ls_a = _quantile_summary(build(5, constant=False), factor_name="factor_value", quantiles=2)
+    tied_b, ls_b = _quantile_summary(build(23, constant=False), factor_name="factor_value", quantiles=2)
+    assert ls_a.iloc[0] == pytest.approx(ls_b.iloc[0])
+    assert tied_a["return"].tolist() == tied_b["return"].tolist()
+
+    _, ls_constant = _quantile_summary(build(5, constant=True), factor_name="factor_value", quantiles=2)
+    assert len(ls_constant) == 0

@@ -99,17 +99,30 @@ def _quantile_summary(
 ) -> tuple[pd.DataFrame, pd.Series]:
     rows: list[dict[str, Any]] = []
     long_short: dict[pd.Timestamp, float] = {}
-    for date_value, date_slice in daily[[factor_name, "forward_return", "date"]].dropna().groupby("date"):
-        if len(date_slice) < quantiles:
+    for date_value, date_slice in daily[["date", "code", factor_name, "forward_return"]].groupby("date"):
+        # Membership is frozen by the factor alone; a missing forward return
+        # never removes a security from its bucket, it only drops out of that
+        # bucket's mean. Ties are broken by code, never by input row order.
+        held = date_slice.dropna(subset=[factor_name])
+        if len(held) < quantiles:
             continue
-        ranks = date_slice[factor_name].rank(method="first")
+        if held[factor_name].nunique() == 1:
+            # A constant cross-section has no directional information: no
+            # quantile split and no long-short spread is reported.
+            continue
+        held = held.sort_values([factor_name, "code"], kind="mergesort")
+        ranks = held[factor_name].rank(method="first")
         bucket = pd.qcut(ranks, quantiles, labels=False, duplicates="drop")
-        tmp = date_slice.assign(quantile=bucket.astype(float) + 1)
+        tmp = held.assign(quantile=bucket.astype(float) + 1)
         grouped = tmp.groupby("quantile")["forward_return"].mean()
         for quantile, value in grouped.items():
+            if pd.isna(value):
+                continue
             rows.append({"date": date_value, "quantile": int(quantile), "return": float(value)})
         if 1 in grouped.index and float(quantiles) in grouped.index:
-            long_short[pd.Timestamp(date_value)] = float(grouped.loc[float(quantiles)] - grouped.loc[1])
+            low, high = grouped.loc[1], grouped.loc[float(quantiles)]
+            if pd.notna(low) and pd.notna(high):
+                long_short[pd.Timestamp(date_value)] = float(high - low)
     table = pd.DataFrame(rows)
     return table, pd.Series(long_short, name=f"{factor_name}_long_short").sort_index()
 

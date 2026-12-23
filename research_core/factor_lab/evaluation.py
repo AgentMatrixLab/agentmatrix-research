@@ -685,20 +685,27 @@ def _daily_long_short_spreads(
 ) -> pd.Series:
     """Top-half minus bottom-half mean return per date, ranked by factor value.
 
-    Ties are broken by row order (rank method="first") so the split is
-    deterministic. With an odd cross-section the median name is excluded. A
-    date contributes only when each half holds at least ``minimum_half_size``
-    valid returns; dates that cannot form two halves are simply absent.
+    Membership is frozen by the factor alone (rows with a missing return stay
+    selected; their returns are simply excluded from the leg means). Ties are
+    broken by code — never by input row order — so a shuffled panel splits
+    identically. With an odd cross-section the median name is excluded. A
+    constant cross-section has no directional information and contributes no
+    spread. A date contributes only when each half holds at least
+    ``minimum_half_size`` valid returns; dates that cannot form two halves are
+    simply absent.
     """
     spreads: dict[pd.Timestamp, float] = {}
     for date, group in frame.groupby("date", sort=True):
-        valid = group[[factor_col, return_col]].dropna()
+        valid = group[[factor_col, return_col, "code"]].dropna(subset=[factor_col])
+        if valid[factor_col].nunique() == 1:
+            continue
+        valid = valid.sort_values([factor_col, "code"], kind="mergesort")
         ranks = valid[factor_col].rank(method="first")
         half = len(valid) // 2
         if half < minimum_half_size:
             continue
-        bottom = valid.loc[ranks <= half, return_col]
-        top = valid.loc[ranks > len(valid) - half, return_col]
+        bottom = valid.loc[ranks <= half, return_col].dropna()
+        top = valid.loc[ranks > len(valid) - half, return_col].dropna()
         if len(bottom) < minimum_half_size or len(top) < minimum_half_size:
             continue
         spreads[pd.Timestamp(date)] = float(top.mean() - bottom.mean())
