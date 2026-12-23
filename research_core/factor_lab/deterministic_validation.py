@@ -378,6 +378,11 @@ def _eligible_panel(panel: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame
 
 
 def _rolling_factor(panel: pd.DataFrame, factor_id: str, config: dict[str, Any], *, window: int | None = None) -> pd.Series:
+    # Audit note (window semantics, unchanged): the rolling window counts
+    # per-code rows in the eligible panel, not market trading days. For the
+    # native transform this is intentional and frozen: the perturbation gate
+    # multiplies the same row-count window, and the precomputed channel declares
+    # its window on the same basis. Do not silently redefine it to calendar days.
     definitions = config["factor"]["definitions"]
     if factor_id not in definitions:
         raise ValueError(f"Unsupported deterministic factor: {factor_id}")
@@ -458,6 +463,11 @@ def _map_factor_values(frame: pd.DataFrame, values: pd.Series) -> pd.Series:
 
 
 def _build_styles(panel: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame:
+    # Audit note (window semantics, unchanged): style windows count per-code
+    # rows in the eligible panel, not market trading days. A code with missing
+    # rows gets its window over surviving rows. This mirrors the factor
+    # transforms below and is left as-is; changing it would redefine the
+    # published style controls.
     styles = config["styles"]
     shares_field = styles["size_shares_field"]
     _require_columns(panel, ["close", "total_turnover", shares_field], "style factors")
@@ -494,14 +504,59 @@ def _build_styles(panel: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame:
     return frame
 
 
-def _attach_forward_returns(frame: pd.DataFrame, horizons: list[int]) -> pd.DataFrame:
+def _attach_forward_returns(
+    frame: pd.DataFrame,
+    horizons: list[int],
+    *,
+    market_calendar: Iterable[pd.Timestamp] | None = None,
+    prices: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Attach forward returns keyed by trading-day position on the market calendar.
+
+    ``market_calendar`` must be the union of trading dates across the full panel,
+    so a label lands on the h-th market day even when a code is missing
+    intermediate rows. ``prices`` (defaults to ``frame``) supplies the close
+    prices for the target dates; pass the full, unfiltered panel so a label can
+    still be priced when the target day's row was removed as ineligible (for
+    example a limit-up day). A missing target price yields NaN — the label is
+    never silently re-dated to a later surviving row.
+    """
     enriched = frame.sort_values(["code", "date"]).copy()
-    grouped = enriched.groupby("code", sort=False)
+    source = frame if prices is None else prices
+    source = source.copy()
+    source["date"] = pd.to_datetime(source["date"]).dt.normalize()
+    if market_calendar is None:
+        calendar = pd.DatetimeIndex(sorted(pd.unique(source["date"])))
+    else:
+        calendar = pd.DatetimeIndex(pd.to_datetime(pd.Index(market_calendar))).normalize().sort_values()
+    position = {date: idx for idx, date in enumerate(calendar)}
+    price_lookup = source.set_index(["code", "date"])["close"]
+    if not price_lookup.index.is_unique:
+        raise MissingDataError(
+            "Price source contains duplicate (code, date) rows; forward labels would be ambiguous.",
+            missing_fields=["date", "code"],
+        )
+
+    dates = pd.to_datetime(enriched["date"]).dt.normalize()
+    day_positions = dates.map(position)
+    unknown = day_positions.isna()
+    if unknown.any():
+        raise MissingDataError(
+            "Frame dates are absent from the market calendar.",
+            details={"unknown_dates": sorted(pd.unique(dates[unknown]).astype(str).tolist())},
+        )
+    day_positions = day_positions.astype("int64")
+    calendar_values = calendar.to_numpy()
     for horizon in horizons:
-        future_price = grouped["close"].shift(-int(horizon))
-        future_date = grouped["date"].shift(-int(horizon))
-        enriched[f"forward_return_{horizon}d"] = future_price / enriched["close"] - 1.0
-        enriched[f"target_date_{horizon}d"] = future_date
+        step = int(horizon)
+        target_positions = (day_positions + step).to_numpy()
+        within = target_positions < len(calendar)
+        target_dates = pd.Series(pd.NaT, index=enriched.index, dtype="datetime64[ns]")
+        target_dates.loc[within] = calendar_values[target_positions[within]]
+        keys = pd.MultiIndex.from_arrays([enriched["code"].to_numpy(), target_dates.to_numpy()])
+        future_price = price_lookup.reindex(keys).to_numpy()
+        enriched[f"target_date_{step}d"] = target_dates.to_numpy()
+        enriched[f"forward_return_{step}d"] = future_price / enriched["close"].to_numpy() - 1.0
     return enriched
 
 
@@ -592,6 +647,18 @@ def _portfolio_metrics(
     direction: float,
     config: dict[str, Any],
 ) -> dict[str, Any]:
+    """Portfolio statistics with signal-first membership (algorithm version 2).
+
+    Membership and weights are frozen from the T-day signal alone; missing
+    forward returns never change membership and never substitute another
+    security. Missing-return treatment: a period's directional return is the
+    equal-weight mean over the *selected* members that have a valid return;
+    when a whole leg is unpriceable — or the signal cross-section is constant —
+    the period's directional return is unavailable (``gross_return=None``) and
+    is excluded from the return aggregates. It is never filled with 0 and never
+    triggers re-selection. Every evaluated period records its selected holdings
+    and coverage, including periods whose returns are missing.
+    """
     portfolio = config["portfolio"]
     quantiles = int(portfolio["quantiles"])
     stride = int(portfolio["rebalance_stride"])
@@ -601,10 +668,35 @@ def _portfolio_metrics(
     previous_long: set[str] | None = None
     previous_short: set[str] | None = None
     for date in dates:
-        group = frame.loc[frame["date"] == date, ["code", factor_col, return_col]].dropna().copy()
+        # Bucket membership is decided by the factor alone. Dropping rows with a
+        # missing forward return before bucketing would let future price
+        # availability change the T-day portfolios — future information leaking
+        # into selection. Missing returns are disclosed instead.
+        group = frame.loc[frame["date"] == date, ["code", factor_col, return_col]].dropna(subset=[factor_col]).copy()
         if len(group) < quantiles:
             continue
         group["_signal"] = direction * group[factor_col]
+        if group["_signal"].nunique() == 1:
+            # A constant cross-section carries no directional information: the
+            # period is recorded without a directional return instead of
+            # manufacturing an arbitrary, row-order dependent split.
+            rows.append(
+                {
+                    "date": pd.Timestamp(date),
+                    "return_status": "constant_signal",
+                    "gross_return": None,
+                    "net_return": None,
+                    "turnover": None,
+                    "long_holdings": [],
+                    "short_holdings": [],
+                    "coverage": {"selected": int(len(group)), "with_return": 0, "missing_returns": 0},
+                    "missing_return_observations": 0,
+                }
+            )
+            continue
+        # Ties are broken by code, not by input row order, so a shuffled panel
+        # selects exactly the same members.
+        group = group.sort_values(["_signal", "code"], kind="mergesort")
         group["_bucket"] = pd.qcut(
             group["_signal"].rank(method="first"),
             quantiles,
@@ -615,36 +707,99 @@ def _portfolio_metrics(
         short_codes = set(group.loc[group["_bucket"] == 0, "code"])
         if not long_codes or not short_codes:
             continue
-        gross = float(group.loc[group["code"].isin(long_codes), return_col].mean())
-        gross -= float(group.loc[group["code"].isin(short_codes), return_col].mean())
+        long_returns = group.loc[group["code"].isin(long_codes), return_col]
+        short_returns = group.loc[group["code"].isin(short_codes), return_col]
+        long_valid = long_returns.dropna()
+        short_valid = short_returns.dropna()
+        missing_returns = int(long_returns.isna().sum() + short_returns.isna().sum())
         if previous_long is None or previous_short is None:
-            turnover = 1.0
+            turnover: float | None = 1.0
         else:
             long_turnover = 1.0 - len(long_codes & previous_long) / max(len(previous_long), 1)
             short_turnover = 1.0 - len(short_codes & previous_short) / max(len(previous_short), 1)
             turnover = (long_turnover + short_turnover) / 2.0
-        rows.append({"date": pd.Timestamp(date), "gross_return": gross, "turnover": turnover, "net_return": gross - turnover * cost})
+        coverage = {
+            "selected": int(len(long_codes) + len(short_codes)),
+            "with_return": int(len(long_valid) + len(short_valid)),
+            "missing_returns": missing_returns,
+        }
+        if long_valid.empty or short_valid.empty:
+            # One whole leg unpriceable: the selected holdings and coverage are
+            # still recorded; the directional return is unavailable, never 0.
+            # The portfolio was held, so it still updates the turnover base.
+            rows.append(
+                {
+                    "date": pd.Timestamp(date),
+                    "return_status": "missing_returns",
+                    "gross_return": None,
+                    "net_return": None,
+                    "turnover": float(turnover) if turnover is not None else None,
+                    "long_holdings": sorted(long_codes),
+                    "short_holdings": sorted(short_codes),
+                    "coverage": coverage,
+                    "missing_return_observations": missing_returns,
+                }
+            )
+            previous_long, previous_short = long_codes, short_codes
+            continue
+        gross = float(long_valid.mean())
+        gross -= float(short_valid.mean())
+        rows.append(
+            {
+                "date": pd.Timestamp(date),
+                "return_status": "ok",
+                "gross_return": gross,
+                "turnover": float(turnover) if turnover is not None else None,
+                "net_return": gross - turnover * cost,
+                "long_holdings": sorted(long_codes),
+                "short_holdings": sorted(short_codes),
+                "coverage": coverage,
+                "missing_return_observations": missing_returns,
+            }
+        )
         previous_long, previous_short = long_codes, short_codes
 
     result = pd.DataFrame(rows)
     if result.empty:
         raise MissingDataError("No valid OOS portfolio observations were produced.")
-    net = result["net_return"]
+    # Return aggregates use only periods with an available directional return;
+    # periods with a constant signal or a wholly unpriceable leg are recorded
+    # but never contribute a fabricated 0.
+    valid = result.loc[result["gross_return"].notna()].reset_index(drop=True)
+    if valid.empty:
+        raise MissingDataError(
+            "Every evaluated period lacks a directional return (constant signal or "
+            "wholly unpriceable legs); no portfolio return statistic is computed."
+        )
+    net = valid["net_return"]
     periods_per_year = float(portfolio["annual_trading_days"]) / stride
     annualized = float((np.prod(1.0 + net) ** (periods_per_year / len(net))) - 1.0) if (net > -1.0).all() else -1.0
     annualized_vol = float(net.std(ddof=int(config["statistics"]["standard_deviation_ddof"])) * math.sqrt(periods_per_year))
-    nav = (1.0 + net).cumprod()
+    # Drawdown is measured from the starting NAV of 1.0, so a first-period loss
+    # is never omitted from the drawdown series.
+    nav = pd.concat([pd.Series([1.0]), 1.0 + net], ignore_index=True).cumprod()
     max_drawdown = float((nav / nav.cummax() - 1.0).min())
     ratio = abs(max_drawdown) / annualized_vol if annualized_vol > 0 else float("inf")
+    turnover_series = pd.to_numeric(result["turnover"], errors="coerce").dropna()
     return {
+        "algorithm_version": 2,
         "observations": int(len(result)),
-        "gross_annualized": float((np.prod(1.0 + result["gross_return"]) ** (periods_per_year / len(result))) - 1.0),
+        "return_observations": int(len(valid)),
+        "missing_return_treatment": (
+            "membership frozen from the T-day signal; missing forward returns never "
+            "substitute securities; a period with a constant signal or a wholly "
+            "unpriceable leg records its holdings and coverage with gross_return=None "
+            "and is excluded from return aggregates"
+        ),
+        "periods": rows,
+        "gross_annualized": float((np.prod(1.0 + valid["gross_return"]) ** (periods_per_year / len(valid))) - 1.0),
         "net_annualized": annualized,
         "annualized_volatility": annualized_vol,
         "max_drawdown": max_drawdown,
         "dd_vol_ratio": ratio,
-        "mean_turnover": float(result["turnover"].mean()),
+        "mean_turnover": float(turnover_series.mean()) if len(turnover_series) else float("nan"),
         "round_trip_cost": cost,
+        "missing_return_observations": int(result["missing_return_observations"].sum()),
     }
 
 
@@ -761,8 +916,21 @@ def validate_panel(
     if not math.isclose(component_total, float(costs["round_trip_total"]), rel_tol=0.0, abs_tol=tolerance):
         raise ValueError("Configured transaction-cost components do not equal round_trip_total.")
 
+    split = config["split"]
+    if pd.Timestamp(split["train_end"]) >= pd.Timestamp(split["oos_start"]):
+        raise ValueError(
+            "Configured split is not sequential: train_end "
+            f"{split['train_end']} must be strictly before oos_start {split['oos_start']}."
+        )
+    if panel[["date", "code"]].duplicated().any():
+        raise MissingDataError(
+            "Panel contains duplicate (date, code) rows; the observation for at least one key is ambiguous.",
+            missing_fields=["date", "code"],
+        )
+
     selected_factor = requested_factor
     fallback_reason = (source_metadata or {}).get("fallback_reason")
+    substitution: dict[str, Any] | None = None
     if (
         precomputed is None
         and requested_factor == config["factor"]["primary"]
@@ -770,6 +938,19 @@ def validate_panel(
     ):
         selected_factor = config["factor"]["fallback"]
         fallback_reason = fallback_reason or "turnover_rate_field_missing"
+        substitution = {
+            "requested": requested_factor,
+            "actual": selected_factor,
+            "deliverable": False,
+        }
+        if release["mode"] == release["external_mode"]:
+            # A policy block, not missing data: it must propagate out of
+            # execute_validation instead of being routed to needs_human.
+            raise ValueError(
+                "External release is blocked: the requested factor was substituted "
+                f"({requested_factor} -> {selected_factor}) because its source field is missing, "
+                "and a substituted factor is never deliverable."
+            )
 
     clean = _eligible_panel(panel, config)
     if precomputed is not None:
@@ -785,8 +966,15 @@ def validate_panel(
         clean["factor_value"] = _rolling_factor(clean, selected_factor, config)
     clean = _build_styles(clean, config)
     horizons = [int(value) for value in config["forward_returns"]["horizons"]]
-    enriched = _attach_forward_returns(clean, horizons)
-    split = config["split"]
+    # Labels are positioned on the union of panel dates (the market calendar) and
+    # priced against the full, unfiltered panel, so per-code gaps and ineligible
+    # target days can neither shift a label nor hide a missing price.
+    market_calendar = sorted(pd.to_datetime(panel["date"]).dt.normalize().unique())
+    enriched = _attach_forward_returns(clean, horizons, market_calendar=market_calendar, prices=panel)
+    label_coverage = {
+        f"{int(horizon)}d": float(enriched[f"forward_return_{int(horizon)}d"].notna().mean())
+        for horizon in horizons
+    }
     train = _bounded_period(enriched, split["train_start"], split["train_end"], horizons)
     if segment == "train":
         if train.empty:
@@ -805,6 +993,9 @@ def validate_panel(
             split=split,
             scope=[split["train_start"], split["train_end"]],
         )
+        train_result["data"]["label_calendar_source"] = "panel_union_dates"
+        train_result["data"]["label_coverage"] = label_coverage
+        train_result["substitution"] = substitution
         return train_result, _frame_hash(panel)
     oos = _bounded_period(enriched, split["oos_start"], split["oos_end"], horizons)
     if train.empty or oos.empty:
@@ -1016,6 +1207,7 @@ def validate_panel(
         "requested_factor": requested_factor,
         "factor_id": selected_factor,
         "fallback_reason": fallback_reason,
+        "substitution": substitution,
         "release_classification": release["mode"],
         "license_checked": bool(release["license_checked"]),
         "data": {
@@ -1026,6 +1218,8 @@ def validate_panel(
             "eligible_rows": int(len(clean)),
             "eligible_codes": int(clean["code"].nunique()),
             "eligible_dates": int(clean["date"].nunique()),
+            "label_calendar_source": "panel_union_dates",
+            "label_coverage": label_coverage,
         },
         "training": {
             "direction": direction,
@@ -1207,7 +1401,13 @@ def execute_validation(
                     "integrity": integrity_report.to_dict(),
                 }
                 _write_json(paths.result, rejected, precision=precision)
-                return rejected
+                # A rejection must not leave a manifest or report from an earlier
+                # successful run of the same factor in the same output root: the
+                # on-disk state has to match the fact that this run was rejected.
+                for stale in (paths.manifest, paths.report):
+                    if stale.exists():
+                        stale.unlink()
+                return {**rejected, "artifacts": {"result": str(paths.result)}}
             if integrity_report.status in ("insufficient_evidence", "not_applicable"):
                 needs_human = {
                     "status": "needs_human",

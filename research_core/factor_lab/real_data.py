@@ -195,10 +195,14 @@ def _render_real_markdown(evaluation: dict[str, Any], strategy: dict[str, Any], 
         backtest = strategy["factors"].get(factor_name, {}).get("summary", {})
         lines.append(
             f"| {factor_name} | {metrics['coverage_ratio']:.4f} | {metrics['rank_ic_mean']:.6f} | "
-            f"{metrics['rank_ic_ir']:.6f} | {metrics['long_short_mean']:.6f} | "
+            f"{metrics['rank_ic_ir']:.6f} | {_format_ls(metrics['long_short_mean'])} | "
             f"{backtest.get('sharpe', float('nan')):.6f} | {backtest.get('max_drawdown', float('nan')):.6f} |"
         )
     return "\n".join(lines) + "\n"
+
+
+def _format_ls(value: Any) -> str:
+    return "N/A" if value is None else f"{float(value):.6f}"
 
 
 def run_factor_set_real_data_job(

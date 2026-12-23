@@ -56,7 +56,13 @@ def test_lookahead_submission_is_rejected_before_statistics(
     ]
     assert "Ref(Ref($close, 1), -2)" in fragments
     # The rejected payload is persisted for audit; no statistical run happened.
-    assert "artifacts" not in result
+    # The rejection carries its result artifact so batch callers can hash and
+    # summarize it (contract correction: rejection is a first-class outcome,
+    # never a batch "error"). No manifest exists because no statistics ran.
+    assert Path(result["artifacts"]["result"]).is_file()
+    persisted = json.loads(Path(result["artifacts"]["result"]).read_text(encoding="utf-8"))
+    assert persisted["status"] == "rejected"
+    assert "manifest" not in result["artifacts"] or result["artifacts"]["manifest"] is None
     assert result["reason"] == "Gate 0 data-integrity check failed"
 
 

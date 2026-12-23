@@ -131,7 +131,7 @@ def render_alpha101_research_report_markdown(report: dict[str, Any]) -> str:
         max_abs_error = item["truth_max_abs_error"]
         lines.append(
             f"| {item['factor_name']} | {item['proof_status']} | {item['truth_status']} | {item['coverage_ratio']:.4f} | "
-            f"{item['rank_ic_mean']:.6f} | {item['rank_ic_ir']:.6f} | {item['long_short_mean']:.6f} | "
+            f"{item['rank_ic_mean']:.6f} | {item['rank_ic_ir']:.6f} | {_format_optional_float(item['long_short_mean'])} | "
             f"{_format_optional_float(truth_match)} | {_format_optional_float(max_abs_error)} |"
         )
     return "\n".join(lines) + "\n"

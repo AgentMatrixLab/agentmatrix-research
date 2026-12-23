@@ -226,12 +226,17 @@ def _build_entry(
     window: int | None = None,
 ) -> dict[str, Any]:
     """Read the written result artifact so the summary carries the real metrics."""
+    # A Gate-0 rejection carries only its result artifact (no manifest/report);
+    # the entry must still be buildable from that shape instead of surfacing as
+    # a batch "error".
+    outcome_artifacts = outcome.get("artifacts") or {}
     artifacts = {
-        "result": outcome["artifacts"]["result"],
-        "manifest": outcome["artifacts"]["manifest"],
-        "report": outcome["artifacts"]["report"],
+        "result": outcome_artifacts.get("result"),
+        "manifest": outcome_artifacts.get("manifest"),
+        "report": outcome_artifacts.get("report"),
     }
     payload = json.loads(Path(artifacts["result"]).read_text(encoding="utf-8"))
+    manifest = outcome.get("manifest") or {}
     return {
         "factor_id": factor_id,
         "status": status,
@@ -241,11 +246,13 @@ def _build_entry(
         "reason": _rejection_reason(payload),
         "metadata": metadata,
         "metrics": _metrics_row(payload, primary_horizon),
-        "result_hash": outcome["manifest"].get("result_hash"),
-        "params_hash": outcome["manifest"].get("params_hash"),
+        "result_hash": manifest.get("result_hash"),
+        "params_hash": manifest.get("params_hash"),
         "artifacts": artifacts,
         "artifact_sha256": {
-            name: _sha256_file(Path(path)) for name, path in artifacts.items() if Path(path).is_file()
+            name: _sha256_file(Path(path))
+            for name, path in artifacts.items()
+            if path is not None and Path(path).is_file()
         },
     }
 
