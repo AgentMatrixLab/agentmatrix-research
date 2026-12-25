@@ -247,6 +247,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override the base window used to derive the parameter-perturbation variants",
     )
+    validate_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Strict evidence mode: adds Newey-West HAC t-tests with overlap correction, "
+            "a strict OOS direction check, an executability research-scenario declaration, "
+            "and records the run in the append-only trial registry"
+        ),
+    )
 
     batch_parser = subparsers.add_parser(
         "validate-batch",
@@ -283,6 +292,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--factors",
         default="",
         help="Optional comma separated subset of factor ids to run from the candidate list",
+    )
+    batch_parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Strict evidence mode: per-factor HAC t-tests and direction checks, plus a "
+            "batch-level BHY multiple-testing correction over the full candidate family "
+            "recorded in the batch manifest"
+        ),
     )
 
     return parser
@@ -555,6 +573,7 @@ def main() -> None:
                 panel_sidecar=args.panel_sidecar or None,
                 segment=args.segment,
                 base_window_override=args.base_window,
+                strict=args.strict,
             )
         except (PrecomputedFactorError, PanelSourceError) as exc:
             print(
@@ -587,6 +606,7 @@ def main() -> None:
                 segment=args.segment,
                 output_dir=args.output_dir or None,
                 factor_ids=subset or None,
+                strict=args.strict,
             )
         except (BatchValidationError, PrecomputedFactorError, PanelSourceError) as exc:
             print(
