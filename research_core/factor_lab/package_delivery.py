@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,6 +68,34 @@ def _required_perturbation_multipliers(config_path: Path) -> list[Any]:
     return multipliers
 
 
+def _variant_measurement_problem(record: Any) -> str | None:
+    """Describe why a perturbation variant record is not a valid measurement,
+    or None when the record carries a complete, valid measurement.
+
+    A valid measurement needs a positive integer ``window`` (booleans are not
+    integers), a finite numeric ``rank_ic_mean`` (booleans, ``null``, ``NaN``
+    and ``±inf`` are rejected) and a boolean ``sign_matches``. An explicit
+    ``measured: false`` is always a problem, and a bare ``measured: true``
+    never substitutes for the measured fields themselves. The validator's own
+    output omits ``measured`` — records whose measured fields are complete and
+    valid are accepted without it.
+    """
+    if not isinstance(record, dict) or not record:
+        return "the record is missing or empty"
+    problems: list[str] = []
+    if record.get("measured") is False:
+        problems.append("measured is false")
+    window = record.get("window")
+    if isinstance(window, bool) or not isinstance(window, int) or window <= 0:
+        problems.append("window is not a positive integer")
+    mean = record.get("rank_ic_mean")
+    if isinstance(mean, bool) or not isinstance(mean, (int, float)) or not math.isfinite(mean):
+        problems.append("rank_ic_mean is not a finite number")
+    if not isinstance(record.get("sign_matches"), bool):
+        problems.append("sign_matches is not a boolean")
+    return "; ".join(problems) if problems else None
+
+
 def _strict_block_reason(
     payload: dict[str, Any],
     required_multipliers: list[Any] | None = None,
@@ -104,17 +133,17 @@ def _strict_block_reason(
             "a factor without measured perturbation variants is not deliverable"
         )
     if required_multipliers is not None:
-        incomplete = []
+        problems = []
         for multiplier in required_multipliers:
             key = str(multiplier)
-            record = variants.get(key)
-            if not isinstance(record, dict) or not record or record.get("measured") is False:
-                incomplete.append(key)
-        if incomplete:
+            problem = _variant_measurement_problem(variants.get(key))
+            if problem is not None:
+                problems.append(f"{key} ({problem})")
+        if problems:
             return (
-                "strict delivery: required perturbation variants "
-                f"{sorted(incomplete)} are missing, empty or explicitly unmeasured; "
-                "every required variant needs a valid measurement record"
+                "strict delivery: required perturbation variants lack valid measurement "
+                f"records: {', '.join(problems)}; every required variant needs a positive "
+                "integer window, a finite numeric rank_ic_mean and a boolean sign_matches"
             )
     unmeasured = [
         key

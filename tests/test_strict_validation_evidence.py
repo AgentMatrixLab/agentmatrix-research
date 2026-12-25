@@ -397,6 +397,12 @@ def _write_result_dir(root: Path, factor_id: str, payload: dict) -> None:
     )
 
 
+def _measured_variant(window: int = 18, mean: float = 0.02, sign: bool = True) -> dict:
+    """A measurement record exactly as the validator emits it: the measured
+    fields are present and valid, and there is no ``measured`` key."""
+    return {"window": window, "rank_ic_mean": mean, "sign_matches": sign}
+
+
 def test_strict_delivery_blocks_substituted_and_preview_results(tmp_path: Path) -> None:
     clean_payload = {
         "status": "validated",
@@ -405,7 +411,7 @@ def test_strict_delivery_blocks_substituted_and_preview_results(tmp_path: Path) 
         "substitution": None,
         "release_classification": "external_release",
         "license_checked": True,
-        "perturbation": {"0.8": {"measured": True}, "1.2": {"measured": True}},
+        "perturbation": {"0.8": _measured_variant(18), "1.2": _measured_variant(26)},
         # Revision round 2: strict packaging also demands a complete
         # executability certification, so the clean fixture declares one.
         "executability": {"certified": True},
@@ -417,7 +423,7 @@ def test_strict_delivery_blocks_substituted_and_preview_results(tmp_path: Path) 
         "substitution": {"requested": "turnover_20d", "actual": "avg_amount_log", "deliverable": False},
         "release_classification": "external_release",
         "license_checked": True,
-        "perturbation": {"0.8": {"measured": True}, "1.2": {"measured": True}},
+        "perturbation": {"0.8": _measured_variant(18), "1.2": _measured_variant(26)},
     }
     results_root = tmp_path / "results"
     _write_result_dir(results_root, "clean_factor", clean_payload)
@@ -450,7 +456,7 @@ def test_strict_delivery_blocks_unmeasured_perturbation(tmp_path: Path) -> None:
         "substitution": None,
         "release_classification": "external_release",
         "license_checked": True,
-        "perturbation": {"0.8": {"measured": True}, "1.2": {"measured": False}},
+        "perturbation": {"0.8": _measured_variant(18), "1.2": {"measured": False}},
     }
     results_root = tmp_path / "results"
     _write_result_dir(results_root, "unmeasured_factor", payload)
@@ -462,7 +468,8 @@ def test_strict_delivery_blocks_unmeasured_perturbation(tmp_path: Path) -> None:
         strict=True,
     )
     assert package["counts"]["included"] == 0
-    assert "unmeasured" in package["excluded_factors"][0]["reason"]
+    assert "1.2" in package["excluded_factors"][0]["reason"]
+    assert "measured is false" in package["excluded_factors"][0]["reason"]
 
 
 # ─────────────── Revision round 2: strict packaging, HAC calendar, BHY family ───────────────
@@ -479,7 +486,7 @@ def test_strict_delivery_requires_certified_and_complete_perturbation_evidence(t
         "substitution": None,
         "release_classification": "external_release",
         "license_checked": True,
-        "perturbation": {"0.8": {"measured": True}, "1.2": {"measured": True}},
+        "perturbation": {"0.8": _measured_variant(18), "1.2": _measured_variant(26)},
         "executability": {"certified": True},
     }
     no_executability = {**complete_payload}
@@ -783,9 +790,9 @@ def test_strict_delivery_checks_required_perturbation_variants(tmp_path: Path) -
     variant named; a complete measured record set is deliverable and preview
     mode is unchanged."""
     config_path = _packaging_config(tmp_path, [0.5, 2.0])
-    complete = _deliverable_payload({"0.5": {"measured": True}, "2.0": {"measured": True}})
-    missing_variant = _deliverable_payload({"0.5": {"measured": True}})
-    empty_record = _deliverable_payload({"0.5": {}, "2.0": {"measured": True}})
+    complete = _deliverable_payload({"0.5": _measured_variant(18), "2.0": _measured_variant(26)})
+    missing_variant = _deliverable_payload({"0.5": _measured_variant(18)})
+    empty_record = _deliverable_payload({"0.5": {}, "2.0": _measured_variant(26)})
     # The pipeline wraps unmeasured evidence in a measured=False envelope that
     # names the missing factor variant.
     unmeasured_wrapped = _deliverable_payload(
@@ -793,7 +800,7 @@ def test_strict_delivery_checks_required_perturbation_variants(tmp_path: Path) -
             "measured": False,
             "unmeasured_variants": ["reversal_1m|window=26"],
             "reason": "the precomputed factor export does not provide the perturbed parameterization",
-            "variants": {"0.5": {"measured": True}},
+            "variants": {"0.5": _measured_variant(18)},
         }
     )
 
@@ -834,10 +841,10 @@ def test_strict_delivery_defaults_to_frozen_config_multipliers(tmp_path: Path) -
     assert frozen_multipliers, "frozen config must declare perturbation multipliers"
 
     complete = _deliverable_payload(
-        {str(m): {"measured": True} for m in frozen_multipliers}
+        {str(m): _measured_variant(18) for m in frozen_multipliers}
     )
     incomplete = _deliverable_payload(
-        {str(m): {"measured": True} for m in frozen_multipliers[:-1]}
+        {str(m): _measured_variant(18) for m in frozen_multipliers[:-1]}
     ) if len(frozen_multipliers) > 1 else _deliverable_payload({})
 
     results_root = tmp_path / "results"
@@ -854,6 +861,91 @@ def test_strict_delivery_defaults_to_frozen_config_multipliers(tmp_path: Path) -
     assert [row["factor_id"] for row in strict["included_factors"]] == ["complete_factor"]
     excluded = {row["factor_id"]: row for row in strict["excluded_factors"]}
     assert str(frozen_multipliers[-1]) in excluded["incomplete_factor"]["reason"]
+
+
+def test_strict_delivery_rejects_variants_without_measured_values(tmp_path: Path) -> None:
+    """Strict packaging treats a perturbation record without real measured
+    values as invalid evidence: every required variant needs a positive
+    integer window, a finite numeric rank_ic_mean and a boolean sign_matches.
+    Each broken record is excluded through the public packaging entry with the
+    specific multiplier and field named, while a valid control in the same
+    batch stays included. A bare ``measured: true`` never substitutes for the
+    measured fields, and the validator's own output (no ``measured`` key) is
+    accepted."""
+    config_path = _packaging_config(tmp_path, [0.5, 2.0])
+    control = _deliverable_payload({"0.5": _measured_variant(18), "2.0": _measured_variant(26)})
+
+    # One broken variant at a time; everything else identical to the control.
+    broken: dict[str, dict] = {
+        "deleted_variant": {"2.0": _measured_variant(26)},
+        "empty_record": {"0.5": {}, "2.0": _measured_variant(26)},
+        "remark_only": {"0.5": {"note": "pending re-run"}, "2.0": _measured_variant(26)},
+        "measured_flag_only": {"0.5": {"measured": True}, "2.0": _measured_variant(26)},
+        "ic_null": {"0.5": {"window": 18, "rank_ic_mean": None, "sign_matches": True}, "2.0": _measured_variant(26)},
+        "ic_infinite": {"0.5": {"window": 18, "rank_ic_mean": float("inf"), "sign_matches": True}, "2.0": _measured_variant(26)},
+        "window_boolean": {"0.5": {"window": True, "rank_ic_mean": 0.02, "sign_matches": True}, "2.0": _measured_variant(26)},
+        "sign_string": {"0.5": {"window": 18, "rank_ic_mean": 0.02, "sign_matches": "false"}, "2.0": _measured_variant(26)},
+        "explicit_unmeasured": {"0.5": {"measured": False}, "2.0": _measured_variant(26)},
+    }
+    expected_problem = {
+        "deleted_variant": "0.5",
+        "empty_record": "0.5",
+        "remark_only": "0.5",
+        "measured_flag_only": "0.5",
+        "ic_null": "rank_ic_mean",
+        "ic_infinite": "rank_ic_mean",
+        "window_boolean": "window",
+        "sign_string": "sign_matches",
+        "explicit_unmeasured": "measured",
+    }
+
+    results_root = tmp_path / "results"
+    _write_result_dir(results_root, "control", control)
+    for name, perturbation in broken.items():
+        _write_result_dir(results_root, name, _deliverable_payload(perturbation))
+
+    strict = build_delivery_package(
+        output_dir=tmp_path / "strict_package",
+        results_root=results_root,
+        copy_artifacts=False,
+        strict=True,
+        config_path=config_path,
+    )
+
+    # The valid control enters included_factors; every broken record is excluded.
+    assert [row["factor_id"] for row in strict["included_factors"]] == ["control"]
+    excluded = {row["factor_id"]: row for row in strict["excluded_factors"]}
+    assert set(excluded) == set(broken)
+    for name, perturbation in broken.items():
+        reason = excluded[name]["reason"]
+        for multiplier in (0.5, 2.0):
+            if str(multiplier) not in perturbation or not perturbation.get(str(multiplier)):
+                assert str(multiplier) in reason, (name, reason)
+        assert expected_problem[name] in reason, (name, reason)
+
+    # The validator's own output omits ``measured``: it must not be rejected.
+    validator_output = _deliverable_payload(
+        {
+            "0.5": {"window": 18, "rank_ic_mean": 0.03, "sign_matches": True},
+            "2.0": {"window": 26, "rank_ic_mean": -0.01, "sign_matches": False},
+        }
+    )
+    validator_root = tmp_path / "validator_results"
+    _write_result_dir(validator_root, "validator_factor", validator_output)
+    strict_validator = build_delivery_package(
+        output_dir=tmp_path / "validator_package",
+        results_root=validator_root,
+        copy_artifacts=False,
+        strict=True,
+        config_path=config_path,
+    )
+    assert [row["factor_id"] for row in strict_validator["included_factors"]] == ["validator_factor"]
+
+    # Preview packaging is unchanged: broken records still ship unfiltered.
+    lenient = build_delivery_package(
+        output_dir=tmp_path / "preview_package", results_root=results_root, copy_artifacts=False
+    )
+    assert lenient["counts"]["included"] == len(broken) + 1
 
 
 def test_strict_hac_expected_calendar_counts_fully_ineligible_day(
